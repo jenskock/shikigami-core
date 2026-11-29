@@ -1,5 +1,6 @@
 """Config loading + personality loading."""
 
+import pytest
 import yaml
 
 from shikigami.config import REPO_ROOT, load_config
@@ -86,3 +87,21 @@ def test_personality_loads():
     assert p.character
     assert p.language == "German"  # keep in sync with the TTS voice
     assert len(p.rules) >= 3
+
+
+def test_stt_elevenlabs_provider(monkeypatch):
+    monkeypatch.setenv("STT_PROVIDER", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "el-key")
+    monkeypatch.setenv("STT_MODEL", "mistral/voxtral-small-transcribe-3-0")
+    monkeypatch.setenv("STT_BASE_URL", "")
+    cfg = load_config()
+    assert cfg.stt.provider == "elevenlabs"
+    assert cfg.stt.api_key == "el-key"
+    assert cfg.stt.model == "scribe_v3_live"  # an OpenAI-side model id is not carried over
+    assert cfg.stt.base_url == ""  # never the LLM router
+
+
+def test_stt_provider_rejects_unknown(monkeypatch):
+    monkeypatch.setenv("STT_PROVIDER", "deepgram")
+    with pytest.raises(ValueError):
+        load_config()

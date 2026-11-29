@@ -15,6 +15,7 @@ llm:
   mock: false # true = canned reply, no network (dev/tests)
 
 stt:
+  provider: "openai" # openai (/audio/transcriptions) | elevenlabs (Scribe v3 Live websocket; env STT_PROVIDER)
   base_url: "" # OpenAI-compatible /audio/transcriptions; defaults to llm.base_url when empty
   api_key: ""
   model: "mistral/voxtral-small-transcribe-3-0" # requesty STT; local: Systran/faster-whisper-medium via make setup-whisper
@@ -24,7 +25,7 @@ stt:
 
 tts:
   # piper-http keeps the GPL Piper binary out of this process. OpenAI/Requesty is optional.
-  provider: "openai" # openai | piper-http | none. "piper" is refused (in-process GPL).
+  provider: "openai" # openai | elevenlabs (Flash v2.5 websocket) | piper-http | none. "piper" is refused (in-process GPL).
   base_url: "https://router.eu.requesty.ai/v1" # piper-http: http://jesktop:5000 (`make setup-piper`)
   api_key: ""
   # provider=openai: Requesty model id. gpt-4o-mini-tts takes a preset voice name;
@@ -36,6 +37,10 @@ tts:
   # accent. Override with TTS_INSTRUCTIONS in .env; "" sends none.
   instructions: "Sprich immer Deutsch, mit natürlicher deutscher Aussprache, auch bei englischen Wörtern und Namen. Du bist Kogane, ein kleines, fröhliches, etwas tollpatschiges Wesen: warm, verspielt, neugierig. Sprich zügig und flüssig wie in einem lockeren Gespräch unter Freunden, mit lebhafter Betonung und kurzen Pausen."
   speed: 1.6 # openai TTS playback speed (0.25..4.0); gpt-4o-mini-tts honours it. null = 1.0
+  # provider=elevenlabs only: a fixed voice id plus high stability keeps Kogane sounding
+  # the same every sentence. Lower stability = more expressive, less consistent.
+  stability: 0.8
+  similarity_boost: 0.8
   piper_voice: "" # unused by the app; the setup script picks the server voice
   response_format: "wav" # piper-http returns WAV. openai TTS in Pipecat is PCM at 24 kHz.
   timeout_s: 30

@@ -208,3 +208,40 @@ def test_openai_compat_tts_labels_pcm_as_24khz():
 
 async def _collect_openai(service):
     return [frame async for frame in service.run_tts("hallo", "ctx")]
+
+
+def test_elevenlabs_tts_flash_defaults(monkeypatch):
+    from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
+
+    monkeypatch.setenv("TTS_PROVIDER", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "el-key")
+    monkeypatch.setenv("TTS_MODEL", "openai/gpt-4o-mini-tts")
+    monkeypatch.setenv("TTS_VOICE", "coral")
+    monkeypatch.setenv("TTS_BASE_URL", "https://router.eu.requesty.ai/v1")
+    monkeypatch.setenv("TTS_SPEED", "1.6")
+    cfg = load_config()
+    cfg.tts.enabled = True
+    assert cfg.tts.model == "eleven_flash_v2_5"
+    assert cfg.tts.voice == "EXAVITQu4vr4xnSDxMaL"  # OpenAI preset replaced
+    assert cfg.tts.base_url == ""
+    service = build_tts(cfg, session=None)
+    assert isinstance(service, ElevenLabsTTSService)
+    assert service._settings.model == "eleven_flash_v2_5"
+    assert service._settings.speed == 1.2  # clamped to the API range
+    assert service._settings.stability == cfg.tts.stability == 0.8
+
+
+def test_elevenlabs_voice_id_from_env(monkeypatch):
+    monkeypatch.setenv("TTS_PROVIDER", "elevenlabs")
+    monkeypatch.setenv("ELEVENLABS_VOICE_ID", "abcdefghij0123456789")
+    assert load_config().tts.voice == "abcdefghij0123456789"
+
+
+def test_elevenlabs_tts_needs_key(monkeypatch):
+    monkeypatch.setenv("TTS_PROVIDER", "elevenlabs")
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("TTS_API_KEY", raising=False)
+    cfg = load_config()
+    cfg.tts.enabled = True
+    with pytest.raises(RuntimeError, match="ELEVENLABS_API_KEY"):
+        build_tts(cfg, session=None)

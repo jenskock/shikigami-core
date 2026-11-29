@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
@@ -33,7 +34,7 @@ from pipecat.turns.user_stop.turn_analyzer_user_turn_stop_strategy import (
 
 from shikigami.brain.actions import TOOL_SCHEMAS, EmoteAction, MoveAction
 from shikigami.brain.agent import Brain
-from shikigami.config import REPO_ROOT, LLMConfig, load_config
+from shikigami.config import REPO_ROOT, Config, LLMConfig, load_config
 from shikigami.memory.store import MemoryStore
 from shikigami.personality.loader import load_personality
 from shikigami.voice.barge_in import (
@@ -670,3 +671,28 @@ def test_turn_waits_for_the_followup_a_tool_asked_for():
     session.append_reply_text("Hallo du!")
     session.note_llm_finished()
     assert session.idle and session._reply == "Hallo du!"
+
+
+def test_build_stt_elevenlabs():
+    from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService
+
+    from shikigami.voice.pipeline import build_stt
+
+    cfg = Config()
+    cfg.stt.provider = "elevenlabs"
+    cfg.stt.api_key = "el-key"
+    cfg.stt.model = "scribe_v3_live"
+    cfg.stt.language = "German"
+    stt = build_stt(cfg)
+    assert isinstance(stt, ElevenLabsRealtimeSTTService)
+    assert stt._settings.model == "scribe_v3_live"
+    assert stt._settings.language == "deu"  # Pipecat maps to ISO-639-3
+
+
+def test_build_stt_elevenlabs_needs_key():
+    from shikigami.voice.pipeline import build_stt
+
+    cfg = Config()
+    cfg.stt.provider = "elevenlabs"
+    with pytest.raises(ValueError):
+        build_stt(cfg)

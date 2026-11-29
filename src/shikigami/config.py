@@ -11,6 +11,9 @@ from pydantic import BaseModel, Field
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "default.yaml"
+ELEVENLABS_STT_MODEL = "scribe_v3_live"
+ELEVENLABS_TTS_MODEL = "eleven_flash_v2_5"  # lowest-latency ElevenLabs model, speaks German
+ELEVENLABS_TTS_VOICE = "EXAVITQu4vr4xnSDxMaL"  # premade "Sarah"; override with ELEVENLABS_VOICE_ID
 
 
 class LLMConfig(BaseModel):
@@ -23,8 +26,12 @@ class LLMConfig(BaseModel):
     mock: bool = False  # canned reply, no network (dev/tests)
 
 
+STTProvider = Literal["openai", "elevenlabs"]
+
+
 class STTConfig(BaseModel):
-    base_url: str = ""  # falls back to llm.base_url
+    provider: STTProvider = "openai"  # openai = /audio/transcriptions; elevenlabs = Scribe realtime
+    base_url: str = ""  # openai: falls back to llm.base_url; elevenlabs: websocket host
     api_key: str = ""
     model: str = "whisper-1"
     language: str = ""  # optional ISO-639-1 or name (German/de); empty = auto-detect
@@ -32,7 +39,7 @@ class STTConfig(BaseModel):
     enabled: bool = True
 
 
-TTSProvider = Literal["openai", "piper", "piper-http", "none"]
+TTSProvider = Literal["openai", "elevenlabs", "piper", "piper-http", "none"]
 VoiceTransport = Literal["sounddevice", "fake"]
 
 
@@ -55,6 +62,9 @@ class TTSConfig(BaseModel):
     voice: str = "alloy"
     instructions: str = ""  # gpt-4o-mini-tts speaking style; empty = not sent
     speed: float | None = None  # 0.25..4.0; None = model default
+    # elevenlabs only: high stability = same delivery every sentence (less expressive)
+    stability: float | None = None  # 0.0..1.0; None = voice default
+    similarity_boost: float | None = None  # 0.0..1.0; how closely to match the voice
     piper_voice: str = ""
     response_format: Literal["wav"] = "wav"  # sounddevice cannot decode mp3/opus
     timeout_s: float = 30.0
@@ -200,7 +210,8 @@ class Config(BaseModel):
     eyes: EyesConfigModel = Field(default_factory=EyesConfigModel)
 
 
-_TTS_PROVIDERS = ("openai", "piper", "piper-http", "none")
+_TTS_PROVIDERS = ("openai", "elevenlabs", "piper", "piper-http", "none")
+_STT_PROVIDERS = ("openai", "elevenlabs")
 _VOICE_TRANSPORTS = ("sounddevice", "fake")
 _TRUE = {"1", "true", "yes", "on"}
 
@@ -211,6 +222,11 @@ def _env(*names: str) -> str | None:
         if v:
             return v
     return None
+
+
+def _looks_like_elevenlabs_voice(voice: str) -> bool:
+    """ElevenLabs voice ids are 20 alphanumerics; OpenAI presets are short names."""
+    return len(voice) == 20 and voice.isalnum()
 
 
 def _env_bool(name: str) -> bool | None:
@@ -256,14 +272,24 @@ def load_config(path: str | Path | None = None) -> Config:
     if v := _env("LLM_MODEL"):
         cfg.llm.model = v
 
+    if v := _env("STT_PROVIDER"):
+        if v not in _STT_PROVIDERS:
+            raise ValueError(f"STT_PROVIDER must be one of {_STT_PROVIDERS}, got {v!r}")
+        cfg.stt.provider = v
     if v := _env("STT_BASE_URL"):
         cfg.stt.base_url = v
     if v := _env("STT_MODEL"):
         cfg.stt.model = v
-    if v := _env("STT_API_KEY", "SHIKIGAMI_API_KEY", "OPENAI_API_KEY"):
-        cfg.stt.api_key = v
-    if not cfg.stt.base_url:
-        cfg.stt.base_url = cfg.llm.base_url
+    if cfg.stt.provider == "elevenlabs":
+        if v := _env("ELEVENLABS_API_KEY", "STT_API_KEY"):
+            cfg.stt.api_key = v
+        if cfg.stt.model.startswith(("mistral/", "whisper", "Systran/")) or not cfg.stt.model:
+            cfg.stt.model = ELEVENLABS_STT_MODEL
+    else:
+        if v := _env("STT_API_KEY", "SHIKIGAMI_API_KEY", "OPENAI_API_KEY"):
+            cfg.stt.api_key = v
+        if not cfg.stt.base_url:
+            cfg.stt.base_url = cfg.llm.base_url
 
     if v := _env("TTS_PROVIDER"):
         if v not in _TTS_PROVIDERS:
@@ -279,13 +305,29 @@ def load_config(path: str | Path | None = None) -> Config:
         cfg.tts.instructions = v
     if v := _env("TTS_SPEED"):
         cfg.tts.speed = float(v)
+    if v := _env("TTS_STABILITY"):
+        cfg.tts.stability = float(v)
+    if v := _env("TTS_SIMILARITY_BOOST"):
+        cfg.tts.similarity_boost = float(v)
     if v := _env("TTS_PIPER_VOICE"):
         cfg.tts.piper_voice = v
-    tts_key = _env("TTS_API_KEY", "SHIKIGAMI_API_KEY", "OPENAI_API_KEY")
-    if tts_key:
-        cfg.tts.api_key = tts_key
-    if not cfg.tts.base_url:
-        cfg.tts.base_url = cfg.llm.base_url
+    if cfg.tts.provider == "elevenlabs":
+        if v := _env("ELEVENLABS_API_KEY", "TTS_API_KEY"):
+            cfg.tts.api_key = v
+        if not cfg.tts.model.startswith("eleven_"):
+            cfg.tts.model = ELEVENLABS_TTS_MODEL
+        if v := _env("ELEVENLABS_VOICE_ID"):
+            cfg.tts.voice = v
+        elif not _looks_like_elevenlabs_voice(cfg.tts.voice):
+            cfg.tts.voice = ELEVENLABS_TTS_VOICE  # "coral" etc. are OpenAI presets
+        if cfg.tts.base_url.startswith("http"):
+            cfg.tts.base_url = ""  # an OpenAI-style router URL; the service uses wss://
+    else:
+        tts_key = _env("TTS_API_KEY", "SHIKIGAMI_API_KEY", "OPENAI_API_KEY")
+        if tts_key:
+            cfg.tts.api_key = tts_key
+        if not cfg.tts.base_url:
+            cfg.tts.base_url = cfg.llm.base_url
 
     if (flag := _env_bool("VOICE_BARGE_IN")) is not None:
         cfg.voice.barge_in = flag

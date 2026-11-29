@@ -34,6 +34,8 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService
+from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAISTTService
 from pipecat.services.openai.tts import OPENAI_SAMPLE_RATE
@@ -73,6 +75,10 @@ _LANG_ALIASES = {
     "japanese": "ja",
 }
 
+
+ELEVENLABS_SAMPLE_RATE = 24000
+ELEVENLABS_SPEED_MIN = 0.7  # the websocket API rejects speeds outside 0.7..1.2
+ELEVENLABS_SPEED_MAX = 1.2
 
 _DIALOGUE_ROLES = frozenset({"user", "assistant", "tool"})
 
@@ -225,6 +231,31 @@ def _http_client(timeout_s: float) -> DefaultAsyncHttpxClient:
     return DefaultAsyncHttpxClient(timeout=OpenAITimeout(timeout_s))
 
 
+def build_stt(cfg: Config) -> FrameProcessor:
+    """Speech-to-text for the mic: OpenAI-compatible upload, or ElevenLabs Scribe streaming."""
+    stt = cfg.stt
+    if stt.provider == "elevenlabs":
+        if not stt.api_key:
+            raise ValueError("stt.provider=elevenlabs needs ELEVENLABS_API_KEY (or STT_API_KEY)")
+        language = stt_language(stt.language).value if stt.language else None
+        # Manual commit: Silero/Smart Turn end the turn, Scribe transcribes as audio streams.
+        return ElevenLabsRealtimeSTTService(
+            api_key=stt.api_key,
+            base_url=stt.base_url or "api.elevenlabs.io",
+            settings=ElevenLabsRealtimeSTTService.Settings(model=stt.model, language=language),
+        )
+    return OpenAISTTService(
+        api_key=stt.api_key or "not-needed",
+        base_url=stt.base_url or None,
+        http_client=_http_client(stt.timeout_s),
+        ttfs_p99_latency=stt.timeout_s,
+        settings=OpenAISTTService.Settings(
+            model=stt.model,
+            language=stt_language(stt.language),
+        ),
+    )
+
+
 def build_tts(
     cfg: Config,
     *,
@@ -260,6 +291,26 @@ def build_tts(
                     voice=cfg.tts.voice,
                     instructions=cfg.tts.instructions or None,
                     speed=cfg.tts.speed,
+                ),
+            )
+        case "elevenlabs":
+            if not cfg.tts.api_key:
+                raise RuntimeError("tts.provider=elevenlabs needs ELEVENLABS_API_KEY")
+            # Websocket stream stays open across sentences: no per-sentence handshake.
+            speed = None
+            if cfg.tts.speed is not None:
+                speed = min(max(cfg.tts.speed, ELEVENLABS_SPEED_MIN), ELEVENLABS_SPEED_MAX)
+            return ElevenLabsTTSService(
+                api_key=cfg.tts.api_key,
+                url=cfg.tts.base_url or "wss://api.elevenlabs.io",
+                sample_rate=ELEVENLABS_SAMPLE_RATE,
+                settings=ElevenLabsTTSService.Settings(
+                    model=cfg.tts.model,
+                    voice=cfg.tts.voice,
+                    language=stt_language(cfg.stt.language) if cfg.stt.language else None,
+                    speed=speed,
+                    stability=cfg.tts.stability,
+                    similarity_boost=cfg.tts.similarity_boost,
                 ),
             )
         case _:
@@ -825,17 +876,8 @@ class VoiceSession(ToolHooks):
             self._audio_in = False
             return fake, fake.output_rate
 
-    def _build_stt(self) -> OpenAISTTService:
-        return OpenAISTTService(
-            api_key=self._cfg.stt.api_key or "not-needed",
-            base_url=self._cfg.stt.base_url or None,
-            http_client=_http_client(self._cfg.stt.timeout_s),
-            ttfs_p99_latency=self._cfg.stt.timeout_s,
-            settings=OpenAISTTService.Settings(
-                model=self._cfg.stt.model,
-                language=stt_language(self._cfg.stt.language),
-            ),
-        )
+    def _build_stt(self) -> FrameProcessor:
+        return build_stt(self._cfg)
 
     def _check_done(self) -> None:
         if not self._llm_done or self._tools > 0 or self._followup_pending:
