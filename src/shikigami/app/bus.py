@@ -17,9 +17,7 @@ class Event:
 
 Handler = Callable[[Event], Awaitable[None]]
 
-# Reflex-level events: they drive gaze and eyes but are not worth remembering. Each
-# camera blip makes a pair of them, and the LLM only sees the last few events, so
-# storing them pushed out the ones that matter (person_arrived, heard, looked).
+# Not stored: they flood the last few events the LLM sees.
 NOT_PERSISTED = frozenset({"face_seen", "face_lost"})
 
 

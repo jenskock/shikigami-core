@@ -46,7 +46,7 @@ class ReflexLoop:
                 if (
                     reading.distance_cm is not None
                     and reading.distance_cm < self._cfg.obstacle_cm
-                    and self._hal.motion.moving
+                    and self._hal.motion.heading == "forward"  # the sensor looks ahead
                 ):
                     await self._hal.motion.stop()
                     await self._bus.publish(

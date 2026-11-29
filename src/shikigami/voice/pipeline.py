@@ -1,8 +1,4 @@
-"""Pipecat voice session: mic or text in, body tools and speech out.
-
-Speech is the LLM text stream. Body tools (move, emote, remember, idle) run
-beside it. The robot's HAL, eyes, reflexes, and dashboard stay in ``App``.
-"""
+"""Pipecat voice session: mic or text in, body tools and speech out."""
 
 from __future__ import annotations
 
@@ -40,6 +36,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAISTTService
+from pipecat.services.openai.tts import OPENAI_SAMPLE_RATE
 from pipecat.services.tts_service import TTSService
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import BaseTransport
@@ -81,11 +78,10 @@ _DIALOGUE_ROLES = frozenset({"user", "assistant", "tool"})
 
 
 def context_has_dialogue(messages: list) -> bool:
-    """True when the completion has a user, assistant, or tool message with content.
+    """True when a message other than system/developer has content.
 
-    OpenAI-compatible servers (llama.cpp, vLLM, Ollama, some routers) reject a
-    request whose only messages are system or developer, and Pipecat then
-    marks the LLM service unusable for the rest of the process.
+    Local OpenAI-compatible servers reject system-only requests, and Pipecat
+    then marks the LLM service unusable for the rest of the process.
     """
     for message in messages:
         if not isinstance(message, dict) or message.get("role") not in _DIALOGUE_ROLES:
@@ -105,7 +101,6 @@ def empty_dialogue_rejection(exception: BaseException) -> bool:
 
 
 def stt_language(name: str) -> Language:
-    """Map a personality or config language onto a Pipecat ``Language``."""
     key = name.strip().lower().replace("_", "-")
     key = _LANG_ALIASES.get(key, key)
     if not key:
@@ -149,9 +144,8 @@ class SituationProcessor(FrameProcessor):
 class TurnGate(FrameProcessor):
     """Run one LLM context at a time so a typed turn cannot overlap a spoken one.
 
-    Idle means LLM done and body tools exited — not that playback finished.
-    An interruption drops the contexts still waiting: the utterance that cut
-    in sends the same conversation again, with its own words added.
+    An interruption drops the waiting contexts: the utterance that cut in
+    resends the conversation with its own words added.
     """
 
     def __init__(self, session: VoiceSession, **kwargs) -> None:
@@ -206,8 +200,6 @@ class SpeakVisualProcessor(FrameProcessor):
 
 
 class LlmTurnProcessor(FrameProcessor):
-    """Follow one LLM response: its text, its end, and the user cutting it off."""
-
     def __init__(self, session: VoiceSession, **kwargs) -> None:
         super().__init__(**kwargs)
         self._session = session
@@ -229,12 +221,7 @@ class LlmTurnProcessor(FrameProcessor):
 
 
 def _http_client(timeout_s: float) -> DefaultAsyncHttpxClient:
-    """HTTP client for OpenAI-compatible STT/TTS.
-
-    OpenAI 3.x ships its own ``Timeout`` (httpx2). Passing std ``httpx.Timeout``
-    nests and blows up mid-request as ``float + Timeout``, which kills STT so
-    the mic hears nothing. Use the SDK's Timeout (or a bare float).
-    """
+    """OpenAI 3.x needs its own ``Timeout``: an ``httpx.Timeout`` fails mid-request."""
     return DefaultAsyncHttpxClient(timeout=OpenAITimeout(timeout_s))
 
 
@@ -243,7 +230,6 @@ def build_tts(
     *,
     session: aiohttp.ClientSession | None,
 ) -> TTSService | None:
-    """The configured speech service, or None when speech is off."""
     if not cfg.tts.enabled:
         return None
     provider = cfg.tts.provider
@@ -264,14 +250,16 @@ def build_tts(
                 timeout_s=cfg.tts.timeout_s,
             )
         case "openai":
-            # Free-text voice: stock OpenAI ids, or VoiceDesign descriptions via Requesty.
             return FreeTextVoiceOpenAITTSService(
                 api_key=cfg.tts.api_key or "not-needed",
                 base_url=cfg.tts.base_url or None,
                 http_client=_http_client(cfg.tts.timeout_s),
+                sample_rate=OPENAI_SAMPLE_RATE,
                 settings=FreeTextVoiceOpenAITTSService.Settings(
                     model=cfg.tts.model,
                     voice=cfg.tts.voice,
+                    instructions=cfg.tts.instructions or None,
+                    speed=cfg.tts.speed,
                 ),
             )
         case _:
@@ -285,9 +273,7 @@ def _user_params(
     mute: MicMute,
     moving: Callable[[], bool],
 ) -> LLMUserAggregatorParams:
-    # An empty start or stop list is filled with the defaults, and those
-    # defaults construct LocalSmartTurnAnalyzerV3. Text-only turns pass a
-    # cheap non-empty list so the ONNX model stays unloaded.
+    # Empty strategy lists get defaults that load the Smart Turn ONNX model.
     if audio_in:
         vad = SileroVADAnalyzer(
             params=VADParams(
@@ -295,10 +281,6 @@ def _user_params(
                 stop_secs=cfg.voice.vad_stop_secs,
             )
         )
-        # The transport's echo guard keeps the robot's own voice out of the
-        # mic, so whatever the VAD hears is the user. A transcript that
-        # arrives after its turn was closed opens a new one, without
-        # interrupting anything.
         start = [
             MotionAwareVADUserTurnStartStrategy(
                 barge_in=cfg.voice.barge_in,
@@ -316,7 +298,6 @@ def _user_params(
                 )
             ]
         else:
-            # Wait for the transcript before closing the turn.
             stop = [
                 SpeechTimeoutUserTurnStopStrategy(
                     user_speech_timeout=cfg.sim.vad_silence_s,
@@ -327,10 +308,6 @@ def _user_params(
         vad = None
         start = [TranscriptionUserTurnStartStrategy()]
         stop = [SpeechTimeoutUserTurnStopStrategy(user_speech_timeout=cfg.sim.vad_silence_s)]
-    # No transcript: stay quiet. llama.cpp, vLLM, and Ollama treat a
-    # developer-role "please repeat" as a system message, reject the request,
-    # and that 400 takes the LLM offline. The stop timeout is the STT budget,
-    # so a slow Whisper reply still joins this turn.
     return LLMUserAggregatorParams(
         vad_analyzer=vad,
         user_mute_strategies=[ManualMuteStrategy(mute)],
@@ -345,12 +322,7 @@ _BACKGROUND_PREFIX = "[Background update, not said by the user] "
 
 
 def portable_messages(messages: list) -> list:
-    """Rewrite mid-conversation system/developer messages as user messages.
-
-    Claude (and other non-OpenAI models behind Requesty) reject system-like
-    messages after the first turn. Pipecat can deliver tool results as
-    ``developer``; keep the first system prompt, rewrite the rest.
-    """
+    """Rewrite system/developer messages after the first as user messages (Claude rejects them)."""
     out: list = []
     for index, message in enumerate(messages):
         if (
@@ -369,18 +341,10 @@ def portable_messages(messages: list) -> list:
 
 
 class CompatibleLLMService(OpenAILLMService):
-    """Chat completions for servers that are not OpenAI's own API.
-
-    ``developer`` is sent as ``user``. Mid-conversation system/developer
-    messages are rewritten for Claude on Requesty. A rejection that means
-    "this turn had no spoken text" does not take the service offline.
-    Spoken words come from the model text stream (and rare apology frames).
-    """
+    """Chat completions for servers that are not OpenAI's own API."""
 
     supports_developer_role = False
-    # Spoken text of the response being generated. Tool handlers read it to tell a
-    # wordless, tool-only response apart (see voice.tools: they then ask for words).
-    response_text = ""
+    response_text = ""  # read by voice.tools to spot tool-only responses
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         if isinstance(frame, LLMFullResponseStartFrame):
@@ -403,8 +367,6 @@ class CompatibleLLMService(OpenAILLMService):
 
 
 class VoiceSession(ToolHooks):
-    """One Pipecat pipeline for the life of the process."""
-
     def __init__(
         self,
         cfg: Config,
@@ -438,8 +400,8 @@ class VoiceSession(ToolHooks):
         self._note_tool_line = note_tool_line
         self._on_ui = on_ui
         self._on_heard = on_heard
-        self.vision_tool = vision_tool  # look / remember_face / forget_face; None = none
-        self.vision_tools = vision_tools  # which of them to offer (empty = all)
+        self.vision_tool = vision_tool
+        self.vision_tools = vision_tools  # empty = all
         self._log = log or logging.getLogger("shikigami.voice")
         self._transport_override = transport
         self._tts_override = tts_service
@@ -452,14 +414,12 @@ class VoiceSession(ToolHooks):
         # Counts turns, so a body tool that outlives its turn cannot close the next.
         self._turn = 0
         self._bot_speaking = False
-        self._user_speaking = False  # VAD says the human is talking right now
-        self.last_turn_t = 0.0  # monotonic end of the last turn (0 = none yet)
-        self._user_msgs = 0  # user messages in the context (one per thing to answer)
-        self._nudged_at = -1  # _user_msgs when we last asked for words after tools
-        # A tool asked for one more completion (run_llm=True). Pipecat sends it straight
-        # back to the LLM, past the TurnGate, so the turn must stay open until it ran.
+        self._user_speaking = False
+        self.last_turn_t = 0.0
+        self._user_msgs = 0
+        self._nudged_at = -1  # _user_msgs at the last nudge_for_words
+        # A tool's run_llm follow-up bypasses the TurnGate, so the turn stays open for it.
         self._followup_pending = False
-        # True only after LLMFullResponseEndFrame (tools already ran).
         self._llm_done = True
         self._reply = ""
         self._input = ""
@@ -501,12 +461,7 @@ class VoiceSession(ToolHooks):
         await self._execute_action(action)
 
     def nudge_for_words(self) -> bool:
-        """A response was only tool calls (often just an emote): run the LLM once more.
-
-        Claude tends to call emote first and would speak after the tool result, but
-        body tools don't run the LLM again, so the turn ended silent. One follow-up
-        per user message, so a model that keeps answering with tools can't loop.
-        """
+        """A response was only tool calls: run the LLM once more, at most once per user message."""
         if self._nudged_at == self._user_msgs:
             return False
         self._nudged_at = self._user_msgs
@@ -515,11 +470,9 @@ class VoiceSession(ToolHooks):
         return True
 
     def expect_followup(self) -> None:
-        """A tool result will run the LLM again: keep this turn open until it has."""
         self._followup_pending = True
 
     def tool_enter(self) -> int:
-        """A body tool started. Returns the turn it belongs to, for ``tool_exit``."""
         self._tools += 1
         return self._turn
 
@@ -530,6 +483,10 @@ class VoiceSession(ToolHooks):
             return
         self._tools -= 1
         self._check_done()
+
+    @property
+    def bot_speaking(self) -> bool:
+        return self._bot_speaking
 
     def note_bot_started(self) -> None:
         self._bot_speaking = True
@@ -542,18 +499,16 @@ class VoiceSession(ToolHooks):
             self._ui(status="thinking")
 
     def on_assistant_text(self, text: str) -> None:
-        """Capture the spoken reply from the assistant aggregator."""
         if text.strip():
             self._reply = text.strip()
 
     def append_reply_text(self, text: str) -> None:
-        """Accumulate streamed LLM tokens so a silent tool-only turn is detectable."""
         if text:
             self._reply += text
 
     def note_llm_started(self) -> None:
         self._llm_done = False
-        self._followup_pending = False  # the awaited follow-up (if any) is this one
+        self._followup_pending = False
         self._ui(status="thinking")
 
     def note_llm_finished(self) -> None:
@@ -561,11 +516,7 @@ class VoiceSession(ToolHooks):
         self._check_done()
 
     def note_interrupted(self) -> None:
-        """The user cut in. The turn is over now.
-
-        Body tools keep running (they are not cancelled by an interruption),
-        but they no longer hold the next turn back.
-        """
+        """The user cut in: end the turn. Running body tools no longer hold it."""
         if self.idle:
             return
         self._llm_done = True
@@ -622,7 +573,6 @@ class VoiceSession(ToolHooks):
             self._timeout_task = None
         self._bot_speaking = False
         if self._reply.strip():
-            # Log spoken text for the dashboard; speech itself came from LLM TTS.
             self._note_tool_line(SayAction(text=self._reply))
             self._log.info("say: %s", self._reply)
         self._memory.log_event(
@@ -666,15 +616,12 @@ class VoiceSession(ToolHooks):
         self.finish_turn()
 
     async def submit_text(self, text: str) -> str:
-        """One typed turn. Spoken turns enter through the transport instead."""
         self._input = text
         if self._cfg.llm.mock or self._worker is None:
             if self._worker is None and not self._cfg.llm.mock:
                 self._log.error("voice pipeline is not running")
                 return ""
             return await self._mock_turn(text)
-        # Wait out a spoken turn already in flight, then own the idle flag
-        # so this typed turn cannot be released by the previous one finishing.
         await self.wait_idle()
         self.mark_busy()
         await self._worker.queue_frame(
@@ -685,7 +632,6 @@ class VoiceSession(ToolHooks):
 
     @property
     def can_speak_up(self) -> bool:
-        """A good moment to start talking on our own: nothing in flight, nobody talking."""
         return (
             self._worker is not None
             and not self._cfg.llm.mock
@@ -695,18 +641,13 @@ class VoiceSession(ToolHooks):
         )
 
     async def notice(self, note: str) -> bool:
-        """Start a turn the robot begins itself (a greeting, a question).
-
-        ``note`` tells the model what it noticed. It goes in as a user message (Claude
-        on Requesty needs one) marked as not spoken by the human. Never waits: if this
-        is not a good moment, nothing happens and it returns False.
-        """
+        """Start a turn the robot begins itself. Returns False if now is not a good moment."""
         if not self.can_speak_up:
             return False
         assert self._worker is not None
         text = f"(Nobody said this. You noticed it yourself: {note})"
         self._input = text
-        self.mark_busy()  # owns the idle flag now; no await happened since the check
+        self.mark_busy()
         await self._worker.queue_frame(
             LLMMessagesAppendFrame([{"role": "user", "content": text}], run_llm=True)
         )
@@ -751,9 +692,6 @@ class VoiceSession(ToolHooks):
                 await service.set_usable(True)
             self.finish_turn()
 
-        # 1.16 still accepts a system message and warns that 2.0 wants
-        # system_instruction. The situation processor rewrites this message
-        # on every turn, which that setting does not.
         context = LLMContext(
             messages=[
                 {
@@ -875,6 +813,7 @@ class VoiceSession(ToolHooks):
                 log=self._log,
                 echo_guard=self._cfg.voice.echo_guard,
                 echo_tail_secs=self._cfg.voice.echo_tail_secs,
+                speaker_volume=self._cfg.sim.speaker_volume,
             )
             return live, live.output_rate
         except Exception as exc:
@@ -899,14 +838,9 @@ class VoiceSession(ToolHooks):
         )
 
     def _check_done(self) -> None:
-        # Wait for LLMFullResponseEndFrame and every body tool handler exited.
-        # Playback is not a lock — Status speaking is visual only.
         if not self._llm_done or self._tools > 0 or self._followup_pending:
             return
         if self._input.strip() and not self._reply.strip() and not self._action_types:
-            # Nothing is said in the model's place. Reasoning tokens count
-            # against llm.max_tokens, so a cap that is too low leaves no room
-            # for the answer itself.
             self._log.warning(
                 "the model said nothing for %r — if this repeats, raise llm.max_tokens",
                 self._input,

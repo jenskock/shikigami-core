@@ -55,6 +55,25 @@ def test_run_falls_back_to_text_when_voice_is_off(tmp_path):
     assert called == [True]
 
 
+def test_run_text_without_pollable_stdin_waits_for_stop(tmp_path, monkeypatch):
+    """systemd gives the service /dev/null as stdin, which epoll rejects (EPERM)."""
+    app = _app(tmp_path)
+
+    def unpollable(_fd):  # what Linux epoll does for /dev/null (macOS kqueue differs)
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr("shikigami.app.loop.StdinLines", unpollable)
+
+    async def main():
+        task = asyncio.create_task(app._run_text())
+        await asyncio.sleep(0.05)
+        assert not task.done()  # keeps running instead of crashing
+        app.request_stop()
+        await asyncio.wait_for(task, 1)
+
+    asyncio.run(main())
+
+
 def test_handle_text_serializes_concurrent_turns(tmp_path):
     """Dashboard + stdin must not overlap — one turn at a time."""
     app = _app(tmp_path)
@@ -93,6 +112,27 @@ def test_toggle_mic_mute_updates_state_and_audio(tmp_path):
     assert app._ui_state.mic_muted is False
     assert app._ui_state.mic == "idle"
     assert muted_flags == [True, False]
+
+
+def test_resolve_speaker_prefers_robot_hat_dac_on_pi():
+    from shikigami.hal.sim.audio import resolve_output_device
+
+    class FakeSD:
+        def query_devices(self, idx=None, kind=None):
+            devs = [
+                {"name": "bcm2835 Headphones: - (hw:2,0)", "max_output_channels": 8},
+                {"name": "USB PnP Sound Device: Audio (hw:1,0)", "max_output_channels": 0},
+                {
+                    "name": "snd_rpi_hifiberry_dac: HifiBerry DAC HiFi pcm5102a-hifi-0 (hw:3,0)",
+                    "max_output_channels": 2,
+                },
+            ]
+            if kind == "output":
+                return {**devs[0], "index": 0}
+            return devs if idx is None else devs[idx]
+
+    assert resolve_output_device(FakeSD(), None) == 2
+    assert resolve_output_device(FakeSD(), 0) == 0  # explicit config still wins
 
 
 def test_sim_audio_from_sim_config_copies_vad():

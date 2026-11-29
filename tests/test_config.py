@@ -1,5 +1,7 @@
 """Config loading + personality loading."""
 
+import yaml
+
 from shikigami.config import REPO_ROOT, load_config
 from shikigami.personality.loader import load_personality
 
@@ -12,8 +14,10 @@ def test_load_default_config(monkeypatch):
     assert cfg.llm.max_tokens >= 1024  # hidden reasoning tokens count against the cap
     assert cfg.sim.input == "mic"
     assert cfg.reflexes.hz >= 20
-    assert cfg.tts.provider == "piper-http"
-    assert cfg.tts.base_url == "http://jesktop:5000"
+    assert cfg.tts.provider == "openai"
+    assert cfg.tts.model == "openai/gpt-4o-mini-tts"
+    assert cfg.stt.model == "mistral/voxtral-small-transcribe-3-0"
+    assert cfg.tts.base_url == "https://router.eu.requesty.ai/v1"
     assert cfg.voice.barge_in is True
     assert cfg.voice.interrupt_while_moving is False
     assert cfg.voice.smart_turn is False
@@ -35,9 +39,9 @@ def test_env_overrides_llm(monkeypatch):
     assert cfg.llm.base_url == "http://jesktop:11434/v1"
     assert cfg.llm.model == "qwen2.5:7b"
     assert cfg.llm.api_key == "sk-test"
-    # stt falls back to the llm base url; tts has its own piper-http default
+    # stt falls back to the llm base url; tts has its own own Requesty default
     assert cfg.stt.base_url == "http://jesktop:11434/v1"
-    assert cfg.tts.base_url == "http://jesktop:5000"
+    assert cfg.tts.base_url == "https://router.eu.requesty.ai/v1"
 
 
 def test_voice_env_overrides(monkeypatch):
@@ -54,6 +58,26 @@ def test_voice_env_overrides(monkeypatch):
     assert cfg.voice.echo_guard is False
     assert cfg.voice.echo_tail_secs == 0.5
     assert cfg.voice.transport == "fake"
+
+
+def test_custom_config_merges_over_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("SHIKIGAMI_BACKEND", raising=False)
+    overlay = tmp_path / "overlay.yaml"
+    overlay.write_text(yaml.safe_dump({"backend": "sim", "sim": {"window": False}}))
+    cfg = load_config(overlay)
+    assert cfg.backend == "sim"  # overlay wins
+    assert cfg.sim.window is False
+    assert cfg.tts.provider == "openai"  # the rest comes from default.yaml
+    assert cfg.perception.detect_hz == load_config().perception.detect_hz
+
+
+def test_pi_overlay_is_headless(monkeypatch):
+    monkeypatch.delenv("SHIKIGAMI_BACKEND", raising=False)
+    cfg = load_config(REPO_ROOT / "config" / "pi.yaml")
+    assert cfg.backend == "picrawler"
+    assert cfg.sim.window is False
+    assert cfg.sim.camera_preview is False
+    assert cfg.perception.track_faces is True  # camera stays on without a display
 
 
 def test_personality_loads():

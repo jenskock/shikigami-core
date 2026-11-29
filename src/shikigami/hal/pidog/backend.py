@@ -14,9 +14,9 @@ from typing import Any
 from ..cameras import make_camera
 from ..errors import BackendUnavailable
 from ..interfaces import HAL, Expression, Motion, SensorReading, Sensors
-from ..sim.audio import SimAudio  # placeholder until a Pi audio HAT is wired
+from ..sim.audio import SimAudio
 
-try:  # guarded: only importable on a Pi with SunFounder libs installed
+try:
     from pidog import PiDog  # type: ignore
 
     _HAS_PIDOG = True
@@ -115,7 +115,6 @@ class PiDogSensors(Sensors):
         self._dog = dog
 
     async def read(self) -> SensorReading:
-        # pidog exposes ultrasonic distance + touch via robot_hat; map here when wired
         raise NotImplementedError("map SensorReading to pidog ultrasonic/touch/IMU")
 
 
@@ -124,12 +123,12 @@ class PiDogHAL(HAL):
         if not _HAS_PIDOG:
             raise BackendUnavailable(INSTALL_HINT)
         log = logging.getLogger("shikigami.pidog")
-        dog = PiDog()  # uses default pin layout; adjust for your build
+        dog = PiDog()
         super().__init__(
             backend="pidog",
             motion=PiDogMotion(dog, log),
             camera=make_camera(cfg, on_robot=True, log=log),
-            audio=SimAudio.from_sim_config(cfg.sim, log=log),  # Pi audio HAT not wired yet
+            audio=SimAudio.from_sim_config(cfg.sim, log=log),
             sensors=PiDogSensors(dog),
             expression=PiDogExpression(dog, log),
         )

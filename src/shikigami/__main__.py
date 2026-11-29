@@ -43,7 +43,6 @@ def build_app(cfg: Config, log: logging.Logger) -> App:
     personality = load_personality(REPO_ROOT / cfg.personality.path)
     if lang := os.environ.get("SHIKIGAMI_LANGUAGE"):
         personality.language = lang
-    # steer STT toward the buddy's language when not set explicitly
     if not cfg.stt.language and personality.language:
         cfg.stt.language = personality.language
     memory = MemoryStore(REPO_ROOT / cfg.memory.path)
@@ -56,6 +55,18 @@ def build_app(cfg: Config, log: logging.Logger) -> App:
 
     bus.subscribe("*", _persist)
     return App(cfg, hal, brain, memory, bus, log=log)
+
+
+def _match_loguru_level(level: str) -> None:
+    """Pipecat logs through loguru, which defaults to DEBUG and ignores ``log_level``.
+
+    At DEBUG it writes the whole LLM context (system prompt + history, kilobytes)
+    on every turn — on the Pi that floods the journal. Same level as our logging.
+    """
+    from loguru import logger
+
+    logger.remove()
+    logger.add(sys.stderr, level=level.upper())
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -93,6 +104,7 @@ def main(argv: list[str] | None = None) -> int:
         ),  # AttributeError on a typo'd level = fail-fast
         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
     )
+    _match_loguru_level(cfg.log_level)
     log = logging.getLogger("shikigami")
     log.info("backend=%s llm=%s@%s", resolve_backend(cfg.backend), cfg.llm.model, cfg.llm.base_url)
 

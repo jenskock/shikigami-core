@@ -19,12 +19,23 @@ class SensorReading:
     touch: bool = False
     imu: dict[str, float] = field(default_factory=dict)
     sound_direction_deg: float | None = None
+    battery_v: float | None = None  # None = this body cannot measure it
+    battery_pct: int | None = None
 
 
 class Motion(abc.ABC):
     @property
     def moving(self) -> bool:
         return False
+
+    @property
+    def heading(self) -> str | None:
+        """Where the body is going: forward | backward | turn, or None.
+
+        Backends that do not know report ``"forward"`` while moving, so the obstacle
+        stop stays on for them.
+        """
+        return "forward" if self.moving else None
 
     @abc.abstractmethod
     async def walk(
@@ -48,6 +59,14 @@ class Motion(abc.ABC):
 
     @abc.abstractmethod
     async def lie(self) -> None: ...
+
+    async def rest(self) -> None:
+        """Power-off pose: servos to 0° and limp where the hardware allows. Default: lie."""
+        await self.lie()
+
+    def wake(self) -> None:
+        """Undo rest() when the power-off did not happen. Default no-op."""
+        return
 
     @abc.abstractmethod
     async def wag(self, duration_s: float | None = None) -> None: ...
@@ -126,7 +145,7 @@ class Expression(abc.ABC):
     async def start(self) -> None: ...
 
     @abc.abstractmethod
-    async def update(self, dt_s: float) -> None: ...  # idle animation tick, called ~20-50 Hz
+    async def update(self, dt_s: float) -> None: ...
 
     @abc.abstractmethod
     async def emote(self, name: str) -> None: ...
@@ -135,7 +154,7 @@ class Expression(abc.ABC):
     async def set_mood(self, mood: str) -> None: ...
 
     @abc.abstractmethod
-    async def speak_visual(self, active: bool) -> None: ...  # mouth/LEDs while talking
+    async def speak_visual(self, active: bool) -> None: ...
 
     @abc.abstractmethod
     async def stop(self) -> None: ...
@@ -156,7 +175,7 @@ class HAL:
         await self.expression.start()
         try:
             await self.camera.start()
-        except Exception as exc:  # camera is optional at runtime
+        except Exception as exc:
             logging.getLogger("shikigami.hal").warning("camera unavailable: %s", exc)
 
     async def stop(self) -> None:

@@ -16,7 +16,7 @@ class BlinkEvent:
     amount: float = 0.0
     peak: float = 0.78
     phase: str = "idle"  # idle | closing | opening | hold
-    queue: int = 0  # remaining blinks in a double-blink chain
+    queue: int = 0
     side: str = "both"  # both | left | right
 
 
@@ -29,18 +29,15 @@ class LifeLayer:
     blink: BlinkEvent = field(default_factory=BlinkEvent)
     _next_blink_s: float = 0.0
     _t: float = 0.0
-    # idle gaze wander state
     wander_x: float = 0.0
     wander_y: float = 0.0
     _wander_tx: float = 0.0
     _wander_ty: float = 0.0
     _next_wander_s: float = 0.0
-    # micro-saccade offsets
     sacc_x: float = 0.0
     sacc_y: float = 0.0
     _next_sacc_s: float = 0.0
     breath: float = 0.0
-    # brow asymmetry drift
     brow_asym: float = 0.0
     _hold_s: float = 0.0
     _close_speed: float = 10.0
@@ -145,7 +142,6 @@ class LifeLayer:
             self.sacc_y = (self.rng.random() * 2 - 1) * amp * 0.7
             self._schedule_saccade()
         else:
-            # decay between saccades
             decay = math.exp(-6.0 * dt)
             self.sacc_x *= decay
             self.sacc_y *= decay

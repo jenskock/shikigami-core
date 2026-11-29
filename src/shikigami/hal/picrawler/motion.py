@@ -1,17 +1,13 @@
-"""HAL Motion adapter for Picrawler / SoftPicrawler (shared mapping).
+"""HAL Motion adapter for Picrawler / SoftPicrawler.
 
-Every crawler call runs one at a time behind a lock, in a worker thread.
-Poses are published as one ``BodyPose`` snapshot, so the body view never mixes
-the angles of one frame with the feet of another.
-
-Following a face is mostly the eyes' job. The body turns only after the face
-has stayed well off to one side for a while, and turns back once it is gone.
+Crawler calls run one at a time behind a lock, in a worker thread.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from typing import Any, Protocol
 
@@ -31,14 +27,17 @@ from .soft import SERVO_LABELS, MoveList, SoftPicrawler
 class _CrawlerLike(Protocol):
     stand_position: int
     current_coord: list
+    servo_positions: list[float]
+    max_dps: float
 
     def do_action(self, motion_name: str, step: int = 1, speed: int = 50) -> None: ...
     def do_step(self, _step: str | list, speed: int = 50, israise: bool = False) -> None: ...
     def current_step_all_leg_angle(self) -> list[float]: ...
     def current_step_all_leg_value(self) -> list[list[float]]: ...
+    def coord2polar(self, coord: list[float]) -> list[float]: ...
+    def limit_angle(self, angles: list[float]) -> tuple[bool, list[float]]: ...
 
 
-# Flat lowered stance (lie) — tip coords close to the body, feet on the ground.
 _LIE_STEP = [
     [45.0, 45.0, -20.0],
     [45.0, 0.0, -20.0],
@@ -51,30 +50,34 @@ def hal_speed_to_sdk(speed: float) -> int:
     return int(max(0.0, min(1.0, float(speed))) * 100)
 
 
-# The two standing shapes the gaits leave the robot in (they alternate sides).
 _STAND_SHAPES = (
     [[45.0, 45.0, -50.0], [45.0, 0.0, -50.0], [45.0, 0.0, -50.0], [45.0, 45.0, -50.0]],
     [[45.0, 0.0, -50.0], [45.0, 45.0, -50.0], [45.0, 45.0, -50.0], [45.0, 0.0, -50.0]],
 )
 
-# Keyframes in one cycle of each gait (MoveList, without the stand-up prefix).
 _GAIT_FRAMES = {"forward": 7, "backward": 7, "turn left": 6, "turn right": 6}
-# Named actions that run faster than the requested speed. The dance has 871
-# keyframes: at speed 50 it would take seven minutes on the robot.
+# The dance has 871 keyframes: at speed 50 it takes seven minutes.
 _ACTION_SPEED = {"dance": 100}
+# Flat-out joint speed during the dance browned the Pi out.
+_ACTION_MAX_DPS = {"dance": 200.0}
+# Slower gestures are quieter under speech and draw less current (~650 ms per keyframe).
+_GESTURE_SPEED = 35
 
-# Face following: how far off-centre (gaze -1..1) the face must be, and for how
-# long, before the body turns; and how long without it before turning back.
+# Standing up with all 12 servos at once browned the Pi out (shared 5 V), so from
+# rest the legs are placed one at a time, then the body is lifted slowly.
+_STAND_CROUCH = 0.35
+_STAND_LEG_SPEED = 40
+_STAND_LIFT_SPEED = 10
+_STAND_NEAR_DEG = 30.0  # summed joint error below which the robot already stands
+
+# The body turns only after a face stays off-centre for a while, and turns back once it is gone.
 _FOLLOW_ENTER = 0.4
 _FOLLOW_DWELL_S = 1.2
 _FOLLOW_RELEASE_S = 2.0
 
 
 def cycle_secs(gait: str, speed: float) -> float:
-    """Seconds one cycle of a gait takes on the robot at a HAL speed (0..1)."""
     frames = _GAIT_FRAMES.get(gait, 7)
-    # Gait keyframes move the joints well under the servo speed limit, so the
-    # speed formula alone sets their length.
     return frames * keyframe_secs(1.0, hal_speed_to_sdk(speed))
 
 
@@ -91,8 +94,6 @@ def steps_for_duration(
 
 
 class PicrawlerMotion(Motion):
-    """Maps high-level HAL verbs onto Picrawler ``do_action`` / ``do_step``."""
-
     def __init__(
         self,
         crawler: _CrawlerLike,
@@ -103,12 +104,15 @@ class PicrawlerMotion(Motion):
         self._log = log
         self._state = state
         self._moving = False
+        self._heading: str | None = None
+        self._abort = threading.Event()  # stop() asks a running walk/turn to end early
+        # After rest() the servos are limp for power-off; any later move (face
+        # following, a gesture) would stiffen them in a half pose, so all are dropped.
+        self._resting = False
         self._lock = asyncio.Lock()
-        # Odometry memory: last pose's feet in the level frame, and which touched.
         self._prev_level: list[tuple[float, float, float]] | None = None
         self._prev_contact: tuple[bool, ...] = ()
-        # Face following.
-        self._follow_side: str | None = None  # side the body is turned to
+        self._follow_side: str | None = None
         self._pending_side: str | None = None
         self._pending_since = 0.0
         self._last_offcentre = 0.0
@@ -117,6 +121,11 @@ class PicrawlerMotion(Motion):
     @property
     def moving(self) -> bool:
         return self._moving
+
+    @property
+    def heading(self) -> str | None:
+        """forward | backward | turn while walking/turning; None for poses and gestures."""
+        return self._heading if self._moving else None
 
     def cycle_secs(self, speed: float, gait: str = "forward") -> float:
         return cycle_secs(gait, speed)
@@ -160,9 +169,16 @@ class PicrawlerMotion(Motion):
             clamped=clamped,
         )
 
-    async def _run(self, label: str, fn: Any, *args: Any, **kwargs: Any) -> None:
+    async def _run(
+        self, label: str, fn: Any, *args: Any, heading: str | None = None, **kwargs: Any
+    ) -> None:
         async with self._lock:
+            if self._resting:
+                self._log.info("[picrawler] %s skipped: resting for power-off", label)
+                return
             self._log.info("[picrawler] %s", label)
+            self._abort.clear()
+            self._heading = heading
             self._moving = True
             prev_cb = getattr(self._c, "on_pose", None)
             soft = isinstance(self._c, SoftPicrawler)
@@ -175,6 +191,7 @@ class PicrawlerMotion(Motion):
                 if soft:
                     self._c.on_pose = prev_cb  # type: ignore[union-attr]
                 self._moving = False
+                self._heading = None
                 if not label.startswith("look"):
                     self._follow_side = None
 
@@ -185,11 +202,20 @@ class PicrawlerMotion(Motion):
         steps = steps_for_duration(duration_s, gait=name, speed=speed)
         await self._run(
             f"walk {direction} x{steps} speed={speed:.2f}",
-            self._c.do_action,
+            self._stepped,
             name,
             steps,
             hal_speed_to_sdk(speed),
+            heading=name,
         )
+
+    def _stepped(self, name: str, steps: int, sdk_speed: Any) -> None:
+        """``do_action`` one step at a time so ``stop()`` can end it between steps."""
+        for _ in range(steps):
+            if self._abort.is_set():
+                self._log.info("[picrawler] %s interrupted", name)
+                return
+            self._c.do_action(name, 1, sdk_speed)
 
     async def turn(
         self,
@@ -207,16 +233,66 @@ class PicrawlerMotion(Motion):
         if angle_deg is not None:
             label += f" {angle_deg:.0f}deg"
         label += f" speed={speed:.2f}"
-        await self._run(label, self._c.do_action, name, steps, hal_speed_to_sdk(speed))
+        await self._run(label, self._stepped, name, steps, hal_speed_to_sdk(speed), heading="turn")
 
     async def sit(self) -> None:
         await self._run("sit", self._c.do_step, "sit", 40)
 
     async def stand(self) -> None:
-        await self._run("stand", self._c.do_step, "stand", 40)
+        if isinstance(self._c, SoftPicrawler):
+            await self._run("stand", self._c.do_step, "stand", 40)
+            return
+        target = [list(leg) for leg in _STAND_SHAPES[0]]
+        stand_angles = self._joint_angles(target)
+        current = list(self._c.servo_positions)
+        if sum(abs(a - b) for a, b in zip(current, stand_angles, strict=False)) < _STAND_NEAR_DEG:
+            await self._run("stand", self._c.do_step, "stand", 40)
+            return
+        crouch = [[x, y, z * _STAND_CROUCH] for x, y, z in target]
+        crouch_angles = self._joint_angles(crouch)
+        angles = list(current)
+        for leg in range(4):
+            angles[leg * 3 : leg * 3 + 3] = crouch_angles[leg * 3 : leg * 3 + 3]
+            await self._run(
+                f"stand: place leg {leg + 1}",
+                self._c.servo_move,
+                list(angles),
+                _STAND_LEG_SPEED,
+            )
+        await self._run("stand: lift", self._c.do_step, target, _STAND_LIFT_SPEED)
+
+    def _joint_angles(self, coords: list[list[float]]) -> list[float]:
+        angles: list[float] = []
+        for coord in coords:
+            alpha, beta, gamma = self._c.coord2polar(list(coord))
+            _flag, limited = self._c.limit_angle([beta, alpha, gamma])
+            angles.extend(limited)
+        return angles
 
     async def lie(self) -> None:
         await self._run("lie", self._c.do_step, _LIE_STEP, 40)
+
+    async def rest(self) -> None:
+        """Every servo slowly to 0°, then limp, so the HAT can be switched off."""
+        if isinstance(self._c, SoftPicrawler):
+            await self.lie()
+            return
+        self._follow_side = None
+        if self._follow_task is not None:
+            self._follow_task.cancel()
+        await self._run("rest (servos to 0°)", self._c.servo_move, [0.0] * 12, 30)
+        self._resting = True
+        try:
+            from robot_hat.utils import reset_mcu
+
+            await asyncio.to_thread(reset_mcu)
+            self._log.info("[picrawler] servos released (limp)")
+        except Exception as exc:  # pragma: no cover - Pi hardware
+            self._log.warning("could not release the servos: %s", exc)
+
+    def wake(self) -> None:
+        """Allow moves again after rest() (the power-off did not happen)."""
+        self._resting = False
 
     async def wag(self, duration_s: float | None = None) -> None:
         frames = len(MoveList().wave)
@@ -226,10 +302,7 @@ class PicrawlerMotion(Motion):
         await self._run("wag/wave", self._c.do_action, "wave", steps, 50)
 
     async def look_at(self, x: float, y: float) -> None:
-        """Point the eyes at (x, y); turn the body only towards a face that stays aside.
-
-        Never blocks: the face tracker calls this from the reflex loop.
-        """
+        """Point the eyes at (x, y). Never blocks: called from the reflex loop."""
         x = max(-1.0, min(1.0, float(x)))
         y = max(-1.0, min(1.0, float(y)))
         if self._state is not None:
@@ -255,7 +328,9 @@ class PicrawlerMotion(Motion):
 
     async def _follow(self, side: str) -> None:
         try:
-            await self._run(f"look {side} (face)", self._c.do_action, f"look {side}", 1, 50)
+            await self._run(
+                f"look {side} (face)", self._c.do_action, f"look {side}", 1, _GESTURE_SPEED
+            )
             self._follow_side = side
             while self._follow_side == side:
                 await asyncio.sleep(0.25)
@@ -263,18 +338,14 @@ class PicrawlerMotion(Motion):
                 if idle >= _FOLLOW_RELEASE_S and not self._lock.locked():
                     await self.settle()
                     break
-        except Exception as exc:  # a failed glance must not kill the tracker
+        except Exception as exc:
             self._log.warning("face follow failed: %s", exc)
         finally:
             if self._follow_side == side:
                 self._follow_side = None
 
     async def settle(self) -> None:
-        """One keyframe back to the nearest standing shape.
-
-        ``stand`` replays the library's stand-up sequence, which crouches first;
-        after a glance or a gesture the robot only needs to straighten out.
-        """
+        """One keyframe back to the nearest standing shape (``stand`` crouches first)."""
         current = self._c.current_step_all_leg_value()
 
         def gap(shape: list[list[float]]) -> float:
@@ -285,13 +356,27 @@ class PicrawlerMotion(Motion):
             )
 
         shape = min(_STAND_SHAPES, key=gap)
-        await self._run("settle", self._c.do_step, [list(leg) for leg in shape], 50)
+        await self._run("settle", self._c.do_step, [list(leg) for leg in shape], _GESTURE_SPEED)
 
     async def stop(self) -> None:
+        self._abort.set()  # a running walk/turn ends after its current step
         await self._run("stop", self._c.do_step, "stand", 40)
 
     async def play_action(self, name: str) -> None:
-        # Accept both underscored and spaced SunFounder names.
         motion = name.replace("_", " ").strip()
-        speed = _ACTION_SPEED.get(motion, 50)
-        await self._run(f"action: {motion}", self._c.do_action, motion, 1, speed)
+        speed = _ACTION_SPEED.get(motion, _GESTURE_SPEED)
+        cap = _ACTION_MAX_DPS.get(motion)
+        if cap is None:
+            await self._run(f"action: {motion}", self._c.do_action, motion, 1, speed)
+            return
+        crawler = self._c
+
+        def capped() -> None:
+            previous = crawler.max_dps
+            crawler.max_dps = min(previous, cap)
+            try:
+                crawler.do_action(motion, 1, speed)
+            finally:
+                crawler.max_dps = previous
+
+        await self._run(f"action: {motion} (max {cap:.0f} °/s)", capped)

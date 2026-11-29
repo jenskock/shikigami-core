@@ -117,7 +117,7 @@ class PeopleTracker:
         tr.name, tr.score, tr.doubt = name, 1.0, None
         tr.next_check_t = now + self.settings.recheck_known_s
         tr.announced = True
-        self.present[name] = now  # they are talking to us already: no extra greeting
+        self.present[name] = now
 
     def forget(self, name: str) -> None:
         for tr in self.tracks.values():
@@ -125,8 +125,6 @@ class PeopleTracker:
                 tr.name, tr.score, tr.attempts, tr.next_check_t = None, 0.0, 0, 0.0
         for key in [k for k in self.present if k.lower() == name.lower()]:
             del self.present[key]
-
-    # -- internals --------------------------------------------------------------------
 
     def _match(self, faces: list[Detection], now: float) -> list[Track]:
         pairs = sorted(

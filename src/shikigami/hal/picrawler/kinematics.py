@@ -47,7 +47,6 @@ LOCAL_SIGN: tuple[tuple[float, float], ...] = (
 SERVO_MAX_DPS = 428.0  # robot_hat Robot.max_dps
 SERVO_STEP_S = 0.010  # robot_hat servo_move step time
 
-# A foot this close to the ground plane carries weight.
 CONTACT_EPS_MM = 3.0
 
 Vec3 = tuple[float, float, float]
@@ -110,9 +109,6 @@ def leg_chains_body(servo_positions: Sequence[float]) -> list[list[Vec3]]:
     return chains
 
 
-# --- vector helpers -------------------------------------------------------
-
-
 def _sub(a: Vec3, b: Vec3) -> Vec3:
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
@@ -149,9 +145,6 @@ def _triangle_dist(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> float:
         if u >= 0 and v >= 0 and u + v <= 1:
             return 0.0
     return min(_seg_dist(p, a, b), _seg_dist(p, b, c), _seg_dist(p, c, a))
-
-
-# --- standing on the floor ------------------------------------------------
 
 
 @dataclass(frozen=True)

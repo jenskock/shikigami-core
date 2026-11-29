@@ -37,100 +37,120 @@ VoiceTransport = Literal["sounddevice", "fake"]
 
 
 class VoiceConfig(BaseModel):
-    """Pipecat turn-taking. Silero replaces the old energy VAD."""
-
     barge_in: bool = True
     interrupt_while_moving: bool = False
-    smart_turn: bool = False  # ket-chat voice uses speech-timeout + wait_for_transcript
+    smart_turn: bool = False
     vad_confidence: float = 0.7
     vad_stop_secs: float = 0.2  # Silero stop; keep this short when Smart Turn is on
     echo_guard: bool = True  # close the mic while the speaker is audible
-    echo_tail_secs: float = 0.3  # room echo after the last sound; device latency is added
+    echo_tail_secs: float = 0.3  # plus device latency
     transport: VoiceTransport = "sounddevice"
 
 
 class TTSConfig(BaseModel):
-    provider: TTSProvider = "piper-http"  # openai | piper | piper-http | none
+    provider: TTSProvider = "piper-http"
     base_url: str = ""  # falls back to llm.base_url
     api_key: str = ""
     model: str = "gpt-4o-mini-tts"
     voice: str = "alloy"
+    instructions: str = ""  # gpt-4o-mini-tts speaking style; empty = not sent
+    speed: float | None = None  # 0.25..4.0; None = model default
     piper_voice: str = ""
-    # WAV only — SimAudio.play (sounddevice) cannot decode mp3/opus/…
-    response_format: Literal["wav"] = "wav"
+    response_format: Literal["wav"] = "wav"  # sounddevice cannot decode mp3/opus
     timeout_s: float = 30.0
     enabled: bool = True
 
 
 class SimConfig(BaseModel):
     window: bool = True
-    camera_preview: bool = True  # second window: webcam feed + detections
+    camera_preview: bool = True
     camera_index: int = 0
-    fake_touch_prob: float = 0.0  # per-tick probability of a simulated touch event
-    fake_sound_prob: float = 0.0  # per-tick probability of a simulated sound event
-    vad_threshold: float = (
-        40.0  # minimum speech RMS (int16); auto-raised above noise floor while listening
-    )
-    vad_silence_s: float = 0.5  # silence after speech before the utterance ends
-    vad_listen_s: float = 3.0  # give up waiting for speech after this many seconds
+    fake_touch_prob: float = 0.0  # per tick
+    fake_sound_prob: float = 0.0  # per tick
+    vad_threshold: float = 40.0  # min speech RMS (int16), raised above the noise floor
+    vad_silence_s: float = 0.5
+    vad_listen_s: float = 3.0  # give up waiting for speech after this long
     mic_device: int | None = None
     speaker_device: int | None = None  # null = prefer MacBook speakers over external DACs
-    mic_gain: float = 8.0  # software gain on capture (MacBook mics are soft ~peak 200)
-    sample_rate: int = 16000  # WAV/STT rate; capture uses the device's native rate
+    speaker_volume: float = 1.0  # 0..1; lower draws less amp current on the Pi
+    mic_gain: float = 8.0  # MacBook mics peak around 200
+    sample_rate: int = 16000  # STT rate; capture uses the device rate
     input: str = "mic"  # text | mic
 
 
 class CameraConfig(BaseModel):
-    """Camera frames. Same contract on Pi (picamera2) and Mac (webcam/file emulation)."""
-
     backend: str = "auto"  # auto | picamera2 | webcam | file
-    file: str = ""  # backend=file: video file or folder of images, played in a loop
-    fps: float = 15.0  # frames delivered per second (Pi rate; the Mac is capped to it)
-    main_size: tuple[int, int] = (1280, 960)  # full frame for snapshots (4:3 like the Pi sensor)
-    detect_size: tuple[int, int] = (320, 240)  # low-res stream the detectors run on
-    pi_profile: bool = True  # webcam/file: emulate Pi stream sizes + rate (off = native, uncapped)
-    flip: str = "none"  # none | h | v | both — camera mounting
-    snapshot_max_side: int = 768  # JPEG snapshot size for the LLM
+    file: str = ""  # video file or image folder, looped
+    fps: float = 15.0
+    main_size: tuple[int, int] = (1280, 960)  # snapshots
+    detect_size: tuple[int, int] = (320, 240)  # detector stream
+    pi_profile: bool = True  # webcam/file: emulate Pi stream sizes and rate
+    flip: str = "none"  # none | h | v | both
+    snapshot_max_side: int = 768
+
+
+class WebcamConfig(BaseModel):
+    """Live camera page served by the running service (the camera is exclusive)."""
+
+    enabled: bool = False
+    host: str = "127.0.0.1"  # "" = every interface (LAN, IPv4 + IPv6); 0.0.0.0 = IPv4 only
+    port: int = 8080
+    fps: float = 10.0  # stream rate cap (the camera itself runs at camera.fps)
+    max_side: int = 960
+    quality: int = 75
 
 
 class PerceptionConfig(BaseModel):
-    track_faces: bool = True  # look at detected faces via the camera
-    face_cooldown_s: float = 2.0  # min time between look_at/emote reactions to faces
-    detect_hz: float = 10.0  # detector rate on the low-res stream (same on Mac and Pi)
-    face_detector: str = "yunet"  # yunet | haar (yunet falls back to haar if the model is missing)
-    face_score: float = 0.7  # YuNet confidence threshold
-    cats: bool = True  # also detect cat faces (Haar until object detection lands)
-    models_dir: str = "data/models"  # `make setup-vision` downloads ONNX models here
-    recognize: bool = True  # SFace face recognition (needs face_detector: yunet + the model)
-    match_threshold: float = 0.40  # SFace cosine; higher = stricter (OpenCV suggests 0.363)
-    recheck_unknown_s: float = 1.5  # re-try recognizing an unknown face this often
-    recheck_known_s: float = 10.0  # re-confirm a known face this often
-    arrive_after_s: float = 0.6  # a face must be visible this long before person_arrived
-    leave_after_s: float = 10.0  # not seen this long -> person_left (turning away is fine)
-    enroll_samples: int = 5  # embeddings stored per remember_face
-    look: bool = True  # offer the look tool (snapshot -> cloud vision model)
-    vision_model: str = ""  # model for look; empty = llm.model (must accept images)
+    track_faces: bool = True
+    face_cooldown_s: float = 2.0
+    detect_hz: float = 10.0
+    face_detector: str = "yunet"  # yunet | haar
+    face_score: float = 0.7
+    cats: bool = True
+    models_dir: str = "data/models"  # filled by `make setup-vision`
+    recognize: bool = True  # SFace; needs face_detector: yunet
+    match_threshold: float = 0.40  # SFace cosine; OpenCV suggests 0.363
+    recheck_unknown_s: float = 1.5
+    recheck_known_s: float = 10.0
+    arrive_after_s: float = 0.6
+    leave_after_s: float = 10.0
+    enroll_samples: int = 5
+    look: bool = True
+    vision_model: str = ""  # empty = llm.model
     look_timeout_s: float = 12.0
-    look_max_tokens: int = 1536  # hidden reasoning counts too; 400 cut answers off
+    look_max_tokens: int = 1536  # hidden reasoning tokens count against this too
 
 
 class AttentionConfig(BaseModel):
-    """When Kogane speaks up on its own (greetings, asking who someone is)."""
-
-    proactive: bool = True  # off = only eyes/body react to people; speech only when asked
-    greet_cooldown_h: float = 3.0  # greet the same person at most this often (survives restarts)
-    ask_unknown: bool = True  # ask an unknown face once who they are
+    proactive: bool = True
+    greet_cooldown_h: float = 3.0
+    ask_unknown: bool = True
     unknown_ask_cooldown_min: float = 30.0
-    min_gap_s: float = 60.0  # at least this long between two proactive lines
-    busy_window_s: float = 20.0  # a turn this recent = already talking: don't interrupt
-    quiet_default_min: float = 30.0  # "sei mal still" without a duration
+    min_gap_s: float = 60.0
+    busy_window_s: float = 20.0
+    quiet_default_min: float = 30.0
+
+
+class UltrasonicConfig(BaseModel):
+    """PiCrawler distance sensor on the Robot HAT (feeds reflexes.obstacle_cm)."""
+
+    enabled: bool = True
+    trig: str = "D2"
+    echo: str = "D3"
+    hz: float = 10.0
+    max_cm: float = 300.0  # farther readings are dropped as unreliable
 
 
 class ReflexConfig(BaseModel):
     hz: float = 20.0
     obstacle_cm: float = 25.0
     touch_react: bool = True
-    emote_gestures: bool = True  # a small body gesture goes with each face
+    emote_gestures: bool = True
+    gesture_cooldown_s: float = 20.0
+
+
+class PowerConfig(BaseModel):
+    allow_shutdown: bool = False  # sleep runs `shutdown -h now`; only config/pi.yaml enables it
 
 
 class MemoryConfig(BaseModel):
@@ -142,8 +162,6 @@ class PersonalityRef(BaseModel):
 
 
 class EyesConfigModel(BaseModel):
-    """Procedural eyes (expression.eyes) — color, blink rate, personality motion."""
-
     color: tuple[int, int, int] = (255, 255, 255)
     glow: float = 0.35
     base_width: float = 1.0
@@ -171,9 +189,12 @@ class Config(BaseModel):
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     sim: SimConfig = Field(default_factory=SimConfig)
     camera: CameraConfig = Field(default_factory=CameraConfig)
+    webcam: WebcamConfig = Field(default_factory=WebcamConfig)
     perception: PerceptionConfig = Field(default_factory=PerceptionConfig)
     attention: AttentionConfig = Field(default_factory=AttentionConfig)
     reflexes: ReflexConfig = Field(default_factory=ReflexConfig)
+    ultrasonic: UltrasonicConfig = Field(default_factory=UltrasonicConfig)
+    power: PowerConfig = Field(default_factory=PowerConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     personality: PersonalityRef = Field(default_factory=PersonalityRef)
     eyes: EyesConfigModel = Field(default_factory=EyesConfigModel)
@@ -199,10 +220,23 @@ def _env_bool(name: str) -> bool | None:
     return raw.strip().lower() in _TRUE
 
 
+def _deep_merge(base: dict, overlay: dict) -> dict:
+    out = dict(base)
+    for key, value in overlay.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
 def load_config(path: str | Path | None = None) -> Config:
-    """Load YAML config, then apply environment overrides (.env is loaded by __main__)."""
-    path = Path(path or os.environ.get("SHIKIGAMI_CONFIG") or DEFAULT_CONFIG_PATH)
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    """Load config/default.yaml, merge an optional overlay over it, apply env overrides."""
+    path = Path(path or os.environ.get("SHIKIGAMI_CONFIG") or DEFAULT_CONFIG_PATH).resolve()
+    data = yaml.safe_load(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8")) or {}
+    if path != DEFAULT_CONFIG_PATH:
+        overlay = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = _deep_merge(data, overlay)
     cfg = Config(**data)
 
     if v := _env("SHIKIGAMI_BACKEND"):
@@ -241,6 +275,10 @@ def load_config(path: str | Path | None = None) -> Config:
         cfg.tts.model = v
     if v := _env("TTS_VOICE"):
         cfg.tts.voice = v
+    if v := _env("TTS_INSTRUCTIONS"):
+        cfg.tts.instructions = v
+    if v := _env("TTS_SPEED"):
+        cfg.tts.speed = float(v)
     if v := _env("TTS_PIPER_VOICE"):
         cfg.tts.piper_voice = v
     tts_key = _env("TTS_API_KEY", "SHIKIGAMI_API_KEY", "OPENAI_API_KEY")

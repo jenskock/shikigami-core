@@ -41,6 +41,7 @@ class _Motion:
 def _app(tmp_path) -> tuple[App, _Motion]:
     cfg = load_config()
     cfg.memory.path = str(tmp_path / "m.db")
+    cfg.reflexes.gesture_cooldown_s = 0.0  # cooldown has its own test
     motion = _Motion()
     faces: list[str] = []
 
@@ -83,12 +84,54 @@ def test_emote_plays_its_gesture_without_holding_the_turn(tmp_path):
     app, motion = _app(tmp_path)
 
     async def run() -> None:
-        await app.execute(EmoteAction(name="curious"))
+        await app.execute(EmoteAction(name="surprised"))
         assert motion.calls == []  # the tool call returned before the body moved
         await _settle(app)
 
     asyncio.run(run())
-    assert motion.calls == ["look left", "look right", "settle"]
+    assert motion.calls == ["look up", "settle"]
+
+
+def test_everyday_faces_keep_the_body_still(tmp_path):
+    """The LLM emotes every turn; only strong faces move the body."""
+    app, motion = _app(tmp_path)
+
+    async def run() -> None:
+        for face in ("neutral", "curious", "confused", "mischievous"):
+            await app.execute(EmoteAction(name=face))
+        await _settle(app)
+
+    asyncio.run(run())
+    assert motion.calls == []
+
+
+def test_gesture_cooldown(tmp_path):
+    app, motion = _app(tmp_path)
+    app.cfg.reflexes.gesture_cooldown_s = 60.0
+
+    async def run() -> None:
+        await app.execute(EmoteAction(name="surprised"))
+        await _settle(app)
+        await app.execute(EmoteAction(name="sad"))  # different face, but too soon
+        await _settle(app)
+
+    asyncio.run(run())
+    assert motion.calls == ["look up", "settle"]
+
+
+def test_same_face_twice_gestures_once(tmp_path):
+    app, motion = _app(tmp_path)
+
+    async def run() -> None:
+        await app.execute(EmoteAction(name="surprised"))
+        await _settle(app)
+        await app.execute(EmoteAction(name="surprised"))
+        await _settle(app)
+        await app.execute(EmoteAction(name="sad"))
+        await _settle(app)
+
+    asyncio.run(run())
+    assert motion.calls == ["look up", "settle", "look down", "settle"]
 
 
 def test_neutral_and_disabled_gestures_keep_the_body_still(tmp_path):

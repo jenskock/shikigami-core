@@ -36,7 +36,6 @@ class Spring:
         x0 = self.value - self.target
         v0 = self.velocity
         e = math.exp(-w * dt)
-        # critically damped
         self.value = self.target + (x0 + (v0 + w * x0) * dt) * e
         self.velocity = (v0 - (v0 + w * x0) * w * dt) * e
         return self.value

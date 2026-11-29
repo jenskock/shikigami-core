@@ -1,4 +1,4 @@
-.PHONY: sync run-sim test lint fmt deploy setup-piper setup-whisper setup-vision enroll-face
+.PHONY: sync run-sim test lint fmt deploy deploy-run setup-pi calibrate calibrate-check servo-check setup-piper setup-whisper setup-vision enroll-face
 
 UV ?= uv
 
@@ -18,8 +18,32 @@ lint: ## ruff check + format check
 fmt: ## ruff format
 	$(UV) run ruff format .
 
-deploy: ## rsync code to the Pi (placeholder; set DEPLOY_HOST in .env)
+deploy: ## rsync code + vision models to the Pi and prepare the venv there (DEPLOY_HOST in .env; docs/pi-setup.md)
 	bash scripts/deploy.sh
+
+deploy-run: ## deploy + (re)start the systemd user service on the Pi
+	DEPLOY_RUN=1 bash scripts/deploy.sh
+
+# make gives recipes /dev/null as stdin, so ssh -tt reads from /dev/tty (run from a terminal).
+setup-pi: ## one-time OS setup on a fresh Pi (scripts/setup-pi.sh via ssh, pty for sudo)
+	@bash -c 'set -a; [[ -f .env ]] && source .env; set +a; H="$${DEPLOY_HOST:-pi@raspberrypi.local}"; ssh "$$H" "cat > /tmp/setup-pi.sh" < scripts/setup-pi.sh && ssh -tt "$$H" "bash /tmp/setup-pi.sh" < /dev/tty'
+
+CAL_ARGS ?=
+CAL_DIR := /tmp/shikigami-cal
+calibrate: ## PiCrawler servo calibration on the Pi (SunFounder script, power check first; docs/pi-setup.md)
+	@bash -c 'set -a; [[ -f .env ]] && source .env; set +a; H="$${DEPLOY_HOST:-pi@raspberrypi.local}"; \
+	  ssh "$$H" "mkdir -p $(CAL_DIR) && cat > $(CAL_DIR)/calibrate-picrawler.sh" < scripts/calibrate-picrawler.sh && \
+	  ssh -tt -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$$H" \
+	    "bash $(CAL_DIR)/calibrate-picrawler.sh $(CAL_ARGS)" < /dev/tty'
+
+calibrate-check: ## only the battery / under-voltage check on the Pi (no servos move)
+	@$(MAKE) --no-print-directory calibrate CAL_ARGS=--check
+
+servo-check: ## move servos to 0° one at a time (robot on a box) to find mis-mounted legs / swapped cables
+	@bash -c 'set -a; [[ -f .env ]] && source .env; set +a; H="$${DEPLOY_HOST:-pi@raspberrypi.local}"; \
+	  ssh "$$H" "mkdir -p $(CAL_DIR) && cat > $(CAL_DIR)/servo_zero_check.py" < scripts/servo_zero_check.py && \
+	  ssh -tt -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$$H" \
+	    "~/shikigami-core/.venv/bin/python -u $(CAL_DIR)/servo_zero_check.py" < /dev/tty'
 
 setup-piper: ## install piper-tts + German voice, start the TTS server (on jesktop or locally)
 	bash scripts/setup-piper.sh

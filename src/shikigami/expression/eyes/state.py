@@ -46,7 +46,6 @@ class FrameState:
     right: EyeState = field(default_factory=EyeState)
     gap: float = 1.0  # inter-eye spacing scale
     time_s: float = 0.0
-    # overlay / special FX flags consumed by renderers
     heart_eyes: float = 0.0  # 0..1
     dizzy: float = 0.0
     sleep_zzz: float = 0.0

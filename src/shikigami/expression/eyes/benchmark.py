@@ -13,7 +13,6 @@ from .state import EyesConfig
 def main(frames: int = 300, size: int = 240) -> int:
     engine = EyesEngine(EyesConfig(seed=42, personality="curious"))
     renderer = PILRenderer(size=size, circular=True)
-    # warm-up
     for i in range(30):
         engine.look_at((i % 20 - 10) / 10.0, 0.0)
         if i % 40 == 0:

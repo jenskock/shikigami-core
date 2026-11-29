@@ -66,7 +66,6 @@ class EyeAnimator:
         self._right_s = _springs_for_eye(self.right, w)
         self._gap_s = Spring(value=self.cfg.gap, target=self.cfg.gap, omega=w)
         self._squash_s = Spring(value=1.0, target=1.0, omega=self.cfg.blink_spring_omega)
-        # gaze channels use snappier omega
         for side in (self._left_s, self._right_s):
             side["pupil_offset_x"].omega = self.cfg.gaze_spring_omega
             side["pupil_offset_y"].omega = self.cfg.gaze_spring_omega

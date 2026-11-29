@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import sys
 import time
 from typing import Any, assert_never
@@ -17,6 +18,7 @@ from ..brain.actions import (
     QuietAction,
     RememberAction,
     SayAction,
+    SleepAction,
     format_tool_call,
 )
 from ..brain.agent import Brain
@@ -25,7 +27,7 @@ from ..config import REPO_ROOT, Config
 from ..hal.interfaces import HAL
 from ..hal.sim.state import SimState
 from ..memory.store import MemoryStore
-from ..perception import FaceTracker, Perception, build_detector
+from ..perception import Detection, FaceTracker, Perception, build_detector
 from ..perception.look import Looker, persona_from
 from ..perception.people import PeopleSettings, PeopleTracker
 from ..perception.pipeline import describe_view
@@ -35,17 +37,13 @@ from ..voice.pipeline import VoiceSession
 from .bus import EventBus
 from .latency import LatencyTracker
 from .stdin_lines import StdinLines
+from .webcam import CameraWebServer
 
-# Gait cycle length for backends that do not report their own.
 _SECS_PER_STEP = 0.4
 
 
 def _duration_for_move(action: MoveAction, motion=None) -> float | None:
-    """Prefer explicit steps (counted strides) over duration_s.
-
-    Steps become a duration with the backend's own cycle length, so the backend
-    turns them back into the same number of steps.
-    """
+    """Steps win over duration_s, converted with the backend's own cycle length."""
     if action.steps is not None and action.steps > 0:
         cycle = getattr(motion, "cycle_secs", None)
         secs = cycle(action.speed) if callable(cycle) else _SECS_PER_STEP
@@ -53,19 +51,33 @@ def _duration_for_move(action: MoveAction, motion=None) -> float | None:
     return action.duration_s
 
 
-# One small body gesture per face, from the crawler's named actions. None of
-# them walks or turns the robot; each ends standing where it started.
+# Sleep powers the robot off. The LLM judges the intent ("geh ins Bett", "schalt dich
+# aus", "fahr runter", ...); this broad word net is only the safety gate that the
+# human's own last words were about sleeping / switching off at all.
+BEDTIME_WORDS = re.compile(
+    r"schl[aä]f"  # schlafen, Schlafenszeit, schlaf gut, einschlafen
+    r"|\bbett"  # ins Bett, Bettzeit
+    r"|\bgute?\s+nacht|nacht\s*ruhe|feierabend"
+    r"|(?:aus|ab)schalt|ausmach|ausknips"  # ausschalten, abschalten, ausmachen
+    r"|\b(?:schalt|mach|knips|stell)\w*\b.{0,25}?\b(?:aus|ab)\b"  # schalt dich (mal) aus
+    r"|(?:her)?unterfahr|\bfahr\w*\b.{0,25}?\b(?:her|r)unter\b"  # herunterfahren, fahr dich runter
+    r"|\bruntergefahren|\bshut\s*down|\bpower\s*off|\bturn\b.{0,20}?\boff\b"
+    r"|\bgo\s+to\s+(?:bed|sleep)|\bgood\s*night",
+    re.IGNORECASE,
+)
+_SLEEP_START_DELAY_S = 1.0
+_SLEEP_SPEECH_WAIT_S = 15.0
+
+
+# Strong faces only: the LLM emotes every turn, and constant gestures read as fidgeting.
 EMOTE_GESTURES: dict[str, tuple[str, ...]] = {
     "happy": ("wave",),
     "love": ("look up", "settle"),
-    "curious": ("look left", "look right", "settle"),
     "surprised": ("look up", "settle"),
-    "confused": ("look right", "settle"),
     "scared": ("look down", "settle"),
     "sad": ("look down", "settle"),
     "sleepy": ("look down", "settle"),
     "angry": ("push up", "stand"),
-    "mischievous": ("look right", "look left", "settle"),
 }
 
 
@@ -87,33 +99,37 @@ class App:
         self.memory = memory
         self.bus = bus
         self.log = log or logging.getLogger("shikigami.app")
-        # SimHAL and SoftPicrawler both expose `.state` + `.dashboard`.
         self._ui_state: SimState | None = getattr(hal, "state", None)
         self._dashboard = getattr(hal, "dashboard", None)
         self._reflex: ReflexLoop | None = None
         self.perception: Perception | None = None
         self.faces = FaceGallery()
         self.looker: Looker | None = None
-        self._vision_tools: tuple[str, ...] = ()  # offered to the voice LLM
+        self._vision_tools: tuple[str, ...] = ()
         self.attention: AttentionPolicy | None = None
         self._reflex_task: asyncio.Task | None = None
-        self._turn_lock = asyncio.Lock()  # serialize stdin / dashboard turns
-        self._body_lock = asyncio.Lock()  # one body motion at a time: moves and gestures
-        self._posture = "stand"  # stand | sit | lie, as last asked for
+        self._turn_lock = asyncio.Lock()
+        self._body_lock = asyncio.Lock()
+        self._posture = "stand"  # stand | sit | lie
         self._gestures: set[asyncio.Task] = set()
+        self._last_gesture: tuple[str, float] | None = None
+        self._last_heard = ""
+        self._sleep_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         self.voice: VoiceSession | None = None
         self._use_voice = use_voice
+        self.webcam: CameraWebServer | None = None
 
     async def start(self) -> None:
         await self.hal.start()
         if self._dashboard is not None:
             dash = self._dashboard
             dash.on_submit = lambda line: asyncio.create_task(self._submit_text(line))
-            dash.on_close = self.request_stop  # quit button / window X
+            dash.on_close = self.request_stop
             dash.on_mute_toggle = self.toggle_mic_mute
         if self.cfg.perception.track_faces or self.cfg.sim.camera_preview:
             self._start_perception()
+        await self._start_webcam()
         if self._use_voice and self.brain is not None:
             self.voice = VoiceSession(
                 self.cfg,
@@ -164,7 +180,6 @@ class App:
             await self.brain.warmup()
 
     def _start_attention(self) -> None:
-        """Speak up on our own when people come and go (rate-limited, see attention)."""
         voice = self.voice
 
         async def notice(note: str) -> bool:
@@ -185,8 +200,36 @@ class App:
         self.bus.subscribe("person_arrived", self.attention.on_event)
         self.bus.subscribe("person_left", self.attention.on_event)
 
+    async def _start_webcam(self) -> None:
+        wcfg = self.cfg.webcam
+        if not wcfg.enabled:
+            return
+
+        def detections() -> list[Detection] | None:
+            res = self.perception.latest() if self.perception is not None else None
+            return res.preview_detections() if res is not None else None
+
+        server = CameraWebServer(
+            self.hal.camera,
+            host=wcfg.host,
+            port=wcfg.port,
+            fps=wcfg.fps,
+            max_side=wcfg.max_side,
+            quality=wcfg.quality,
+            detections=detections,
+            view=lambda: self._state_dict()["in_view"],
+            sensors=self.hal.sensors.read,
+            on_sleep=lambda: self._start_sleep(check_words=False),
+            log=logging.getLogger("shikigami.webcam"),
+        )
+        try:
+            await server.start()
+        except OSError as exc:  # port taken: the robot still runs, just without the page
+            self.log.warning("camera stream off: %s:%d — %s", wcfg.host, wcfg.port, exc)
+            return
+        self.webcam = server
+
     def _start_perception(self) -> None:
-        """Detector + people (tracks, recognition) on the camera. Same on Mac and Pi."""
         pcfg = self.cfg.perception
         plog = logging.getLogger("shikigami.perception")
         self.faces = FaceGallery.from_rows(self.memory.faces())
@@ -219,7 +262,6 @@ class App:
         self._vision_tools = tuple(tools)
 
     async def vision_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
-        """look / remember_face / forget_face from the voice LLM. Returns what happened."""
         if name == "look":
             if self.looker is None:
                 return {"ok": False, "error": "looking is not available"}
@@ -229,9 +271,8 @@ class App:
             result = await self.looker.look(question)
             await self.bus.publish("looked", {"saw": result.get("saw", result.get("error"))})
             if result.get("ok"):
-                # The answer is already in the robot's voice: speak it, no 2nd completion.
                 return {**result, "say": result["saw"], "run_llm": False}
-            return {**result, "run_llm": True}  # let the LLM say it can't see
+            return {**result, "run_llm": True}
         person = str(args.get("name") or "").strip()
         if not person:
             return {"ok": False, "error": "no name given"}
@@ -265,11 +306,9 @@ class App:
         return {"ok": False, "error": f"unknown tool {name}"}
 
     def request_stop(self) -> None:
-        """Ask the input loops to exit (dashboard quit button, window X, q key)."""
         self._stop_event.set()
 
     def toggle_mic_mute(self) -> None:
-        """Dashboard Mute / Ctrl+M — drop mic audio; typed text still works."""
         if self._ui_state is None:
             return
         muted = not self._ui_state.mic_muted
@@ -305,6 +344,8 @@ class App:
             self._reflex_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._reflex_task
+        if self.webcam is not None:
+            await self.webcam.stop()
         if self.perception is not None:
             await asyncio.to_thread(self.perception.stop)
         await self.hal.stop()
@@ -333,7 +374,6 @@ class App:
                 setattr(self._ui_state, key, value)
 
     def _note_tool(self, action: Action) -> None:
-        """Push every finalized tool call into logs + dashboard tool panel."""
         line = format_tool_call(action)
         self.log.info("tool %s", line)
         if self._ui_state is not None:
@@ -344,24 +384,23 @@ class App:
             self._ui_state.append_tool(line)
 
     async def _on_voice_heard(self, text: str) -> None:
-        """Mic turn transcript: same dashboard breadcrumbs as a typed turn."""
+        self._last_heard = text
         heard = text if len(text) <= 48 else text[:47] + "…"
         self._note_tool_marker(f"── turn · {heard} ──")
         await self.bus.publish("heard", {"text": text})
 
     async def _submit_text(self, text: str) -> None:
-        """Dashboard fire-and-forget entry: serialize via handle_text, log failures."""
         try:
             await self.handle_text(text)
         except Exception as exc:
             self.log.exception("dashboard turn failed: %s", exc)
 
     async def handle_text(self, text: str) -> None:
-        """One typed turn. Mic turns enter the Pipecat pipeline on their own."""
         async with self._turn_lock:
             await self._handle_text_locked(text)
 
     async def _handle_text_locked(self, text: str) -> None:
+        self._last_heard = text
         self._set_sim_state(last_heard=text, status="thinking")
         heard = text if len(text) <= 48 else text[:47] + "…"
         self._note_tool_marker(f"── turn · {heard} ──")
@@ -393,16 +432,69 @@ class App:
         elif isinstance(action, QuietAction):
             if self.attention is not None:
                 self.attention.set_quiet(action.minutes)
+        elif isinstance(action, SleepAction):
+            self._start_sleep()
         else:
             assert_never(action)
 
-    def _start_gesture(self, emote: str) -> None:
-        """Play the face's body gesture in the background, if the body is free.
+    def _start_sleep(self, *, check_words: bool = True) -> None:
+        """Rest and power off. Voice needs the human's words; the web button doesn't."""
+        if check_words and not BEDTIME_WORDS.search(self._last_heard):
+            self.log.warning(
+                "sleep ignored: last words %r say nothing about sleeping", self._last_heard
+            )
+            return
+        if self._sleep_task is not None and not self._sleep_task.done():
+            return
+        self._sleep_task = asyncio.create_task(self._go_to_sleep(), name="sleep")
 
-        Skipped while the robot moves, sits, or lies, and while another gesture
-        runs: a gesture must never fight a move the human asked for.
-        """
-        steps = EMOTE_GESTURES.get(emote.lower().strip())
+    async def _go_to_sleep(self) -> None:
+        await asyncio.sleep(_SLEEP_START_DELAY_S)
+        deadline = time.monotonic() + _SLEEP_SPEECH_WAIT_S
+        while self.voice is not None and self.voice.bot_speaking and time.monotonic() < deadline:
+            await asyncio.sleep(0.2)
+        motion = self.hal.motion
+        try:
+            async with self._body_lock:
+                await motion.rest()
+            self._posture = "lie"
+        except Exception as exc:
+            self.log.warning("bedtime rest failed: %s", exc)
+        if not self.cfg.power.allow_shutdown:
+            self.log.info("bedtime: body resting; power.allow_shutdown is off, staying on")
+            self._wake_body()
+            return
+        self.log.warning("bedtime: shutting the machine down")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "sudo",
+                "-n",
+                "/usr/sbin/shutdown",
+                "-h",
+                "now",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _out, err = await proc.communicate()
+        except OSError as exc:
+            self.log.error("bedtime: shutdown failed to start: %s", exc)
+            self._wake_body()
+            return
+        if proc.returncode != 0:
+            self._wake_body()
+            self.log.error(
+                "bedtime: shutdown refused (%s): %s — run `make setup-pi` for the sudoers rule",
+                proc.returncode,
+                err.decode(errors="replace").strip(),
+            )
+
+    def _wake_body(self) -> None:
+        self.hal.motion.wake()
+
+    def _start_gesture(self, emote: str) -> None:
+        """Play the face's body gesture in the background, only while the body is idle."""
+        name = emote.lower().strip()
+        steps = EMOTE_GESTURES.get(name)
         if (
             not steps
             or not self.cfg.reflexes.emote_gestures
@@ -411,6 +503,12 @@ class App:
             or self._body_lock.locked()
         ):
             return
+        now = time.monotonic()
+        if self._last_gesture is not None:
+            last_name, last_at = self._last_gesture
+            if last_name == name or now - last_at < self.cfg.reflexes.gesture_cooldown_s:
+                return
+        self._last_gesture = (name, now)
         task = asyncio.create_task(self._run_gesture(steps), name=f"gesture-{emote}")
         self._gestures.add(task)
         task.add_done_callback(self._gestures.discard)
@@ -423,7 +521,6 @@ class App:
                     if step == "stand":
                         await motion.stand()
                     elif step == "settle":
-                        # One keyframe back to standing; backends without it re-stand.
                         settle = getattr(motion, "settle", None)
                         await (settle() if settle is not None else motion.stand())
                     else:
@@ -491,15 +588,21 @@ class App:
         await self._run_text()
 
     async def _run_text(self) -> None:
+        try:
+            lines = StdinLines(sys.stdin.fileno())
+        except (OSError, ValueError):
+            # Under systemd stdin is /dev/null, which epoll refuses.
+            self.log.info("no interactive stdin (running as a service?) — typed input off")
+            await self._stop_event.wait()
+            return
         print("you> ", end="", flush=True)
-        lines = StdinLines(sys.stdin.fileno())
         try:
             while True:
                 try:
                     line = await self._race_stop(lines.__anext__())
-                except StopAsyncIteration:  # Ctrl-D / EOF
+                except StopAsyncIteration:
                     break
-                if line is None:  # stop requested (window closed / quit button)
+                if line is None:
                     break
                 if line.strip():
                     await self.handle_text(line.strip())

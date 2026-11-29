@@ -233,7 +233,6 @@ class BodyView(QWidget):
         w, h = float(self.width()), float(self.height())
         yaw, pitch = self._cam_yaw, self._cam_pitch
         scale = min(w, h) * (1.0 - 2.0 * _PAD_FRAC) / (2.0 * self._ref_radius)
-        # Aim at a point a little above the floor so the robot sits mid-frame.
         aim = project_point((0.0, 0.0, scene.level.height * 0.5), yaw, pitch)
         ox, oy = w / 2.0 - aim[0] * scale, h / 2.0 + aim[1] * scale
 
@@ -244,7 +243,6 @@ class BodyView(QWidget):
         pose = scene.pose
         self._paint_floor(painter, scr, pose)
 
-        # Shadow of the body and the triangle or square the robot stands on.
         shadow = QPolygonF([scr((p[0], p[1], 0.0)) for p in scene.body_bottom])
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(_C_SHADOW)
@@ -312,7 +310,6 @@ class BodyView(QWidget):
             painter.drawLine(scr(top[i]), scr(top[(i + 1) % 4]))
             painter.drawLine(scr(bot[i]), scr(bot[(i + 1) % 4]))
             painter.drawLine(scr(top[i]), scr(bot[i]))
-        # Nose marker: which way is forward.
         front_mid = (
             (top[0][0] + top[1][0]) / 2,
             (top[0][1] + top[1][1]) / 2,
@@ -335,7 +332,6 @@ class BodyView(QWidget):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(colour)
         painter.drawEllipse(knee, 3.0, 3.0)
-        # Swinging foot: a hollow ring and a drop line to the floor.
         down = i < len(scene.contact) and scene.contact[i]
         if down:
             painter.setBrush(_C_BODY)

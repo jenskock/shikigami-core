@@ -47,7 +47,7 @@ _MOTION: dict[str, dict[str, float]] = {
     "focused": {"wander": 0.1},
     "mischievous": {"glance": 0.6, "glance_hz": 0.22},
 }
-_POP_SECS = 0.35  # a new emotion arrives with a small pop, so the change is seen
+_POP_SECS = 0.35
 
 
 @dataclass
@@ -183,7 +183,6 @@ class EyesEngine:
         gx = self._gaze_x * 0.55 + self.life.wander_x * wander + self.life.sacc_x
         gy = -self._gaze_y * 0.4 + self.life.wander_y * wander + self.life.sacc_y
         if glance := motion.get("glance", 0.0):
-            # Hold the look to each side for a while instead of swinging evenly.
             swing = math.sin(self._t * math.tau * motion.get("glance_hz", 0.3))
             gx += glance * max(-1.0, min(1.0, swing * 2.5))
         gy += motion.get("look_down", 0.0)
@@ -236,7 +235,6 @@ class EyesEngine:
         ) * math.sin(t * 27.0)
         bob = -motion.get("bob", 0.0) * abs(math.sin(t * math.pi * motion.get("bob_hz", 1.0)))
         pulse = 1.0 + motion.get("pulse", 0.0) * math.sin(t * 2.6)
-        # The lid sinks slowly, then jerks back up, like fighting sleep.
         droop = motion.get("droop", 0.0) * ((t * 0.35) % 1.0) ** 2
         for eye in (left, right):
             eye.x += jitter

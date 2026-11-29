@@ -157,7 +157,9 @@ Troubleshooting a silent mic:
 - `config/default.yaml` — everything: backend, llm/stt/tts endpoints+models, sim
   (face window, camera preview window, camera index, mic, input mode, simulated
   touch/sound event probabilities), perception, reflexes, memory path, personality
-  path. CLI flags `--no-window` / `--no-camera` override.
+  path. CLI flags `--no-window` / `--no-camera` override. A custom config
+  (`--config` / `SHIKIGAMI_CONFIG`) is deep-merged over `default.yaml` —
+  `config/pi.yaml` is the headless-Pi overlay.
 - Sim sensors are simulated (distance is a random walk; touch/sound events are random
   and off by default — set `sim.fake_touch_prob` / `sim.fake_sound_prob` to demo them).
   Only the webcam/mic/speaker are real hardware in the sim backend.
@@ -177,22 +179,31 @@ Cloud ↔ local is a config change: point `LLM_BASE_URL` / `STT_BASE_URL` / `TTS
 at your Ollama / Whisper (`make setup-whisper`) / Piper (`make setup-piper`) servers on
 `jesktop` and no code changes.
 
-## Raspberry Pi
+## Raspberry Pi (headless, over the network)
 
-Target: Pi 3 Model B+ (Bookworm 64-bit) — no LLM on device; it only runs the HAL,
-reflexes, STT/TTS clients and talks to the inference box. PiDog preferred (head /
-expression), PiCrawler as alternative. The `picrawler` motion path maps HAL verbs to
-SunFounder `do_action`/`do_step` (SoftPicrawler on Mac when libs are missing). Install
-on the Pi: `pip install pidog robot_hat vilib` (or `picrawler ...`).
+Full checklist: [docs/pi-setup.md](docs/pi-setup.md). The Pi runs without a display —
+`config/pi.yaml` (merged over `config/default.yaml`) turns the sim window and camera
+preview off; camera, face recognition and `look()` still run. Until a display is
+attached, the PiCrawler expression is log-only (`hal/picrawler/backend.py`).
+
+```bash
+make setup-pi               # once: OS prep on the fresh Pi (apt, camera/i2c/spi, uv) via ssh
+make deploy                 # rsync code + vision models to DEPLOY_HOST, prepare the Pi venv
+make calibrate              # interactive servo calibration on the Pi, before the first run
+DEPLOY_PUSH_ENV=1 make deploy  # once: also copy .env (API keys) to the Pi
+DEPLOY_RUN=1 make deploy    # (re)start the systemd user service `shikigami` on the Pi
+```
+
+The Pi venv uses the **system python with `--system-site-packages`**, so apt's
+`python3-picamera2` is importable; SunFounder libs go into the venv
+(`uv pip install 'robot-hat @ git+https://github.com/sunfounder/robot-hat.git@v2.0' 'picrawler @ git+https://github.com/sunfounder/picrawler.git' pyaudio` — neither lib is on PyPI in a compatible combo, robot_hat v2.x also imports pyaudio). Run on the Pi:
+`SHIKIGAMI_CONFIG=config/pi.yaml uv run shikigami`. Logs: `journalctl --user -u shikigami -f`.
+
+On the Mac the same `picrawler` backend falls back to SoftPicrawler + dashboard:
 
 ```bash
 uv run sim                 # SoftPicrawler + BODY dashboard on Mac (config backend: picrawler)
 uv run sim --backend sim   # label-only sim HAL (no gait / body pose)
-```
-
-```bash
-make deploy            # rsync to DEPLOY_HOST (placeholder)
-DEPLOY_RUN=1 make deploy  # rsync + start on the Pi
 ```
 
 ## Development

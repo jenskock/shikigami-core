@@ -72,7 +72,6 @@ class ReferenceRing:
             take = min(n, available)
             if take == 0:
                 return out
-            # First index of the take-window in the ring (oldest of the block).
             start = (self._write - delay - take) % self._capacity
             start_out = n - take
             first = min(take, self._capacity - start)
@@ -152,7 +151,6 @@ class NlmsEchoCanceller:
                 ref_power = float(np.dot(x, x))
                 if ref_power < _REF_ACTIVE_RMS * _REF_ACTIVE_RMS:
                     continue
-                # Double-talk: near much louder than the reference filter input.
                 if abs(near_f[i]) > _DOUBLE_TALK_RATIO * (abs(y) + 1.0):
                     continue
                 w += (mu / (ref_power + _EPS)) * e * x

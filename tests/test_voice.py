@@ -178,6 +178,18 @@ def _sound_output(speaker: SpeakerActivity, playout: Playout | None) -> _SoundOu
     return output
 
 
+def test_speaker_volume_scales_output_but_echo_guard_sees_full_level():
+    speaker = SpeakerActivity(tail_secs=0.05)
+    playout = Playout(64000)
+    output = _sound_output(speaker, playout)
+    output._volume = 0.5
+    quiet = np.full(320, 50, dtype=np.int16)  # above _AUDIBLE_PEAK (32), 25 after scaling
+    playout.put(quiet.tobytes())
+    out = np.frombuffer(output.render(640), dtype=np.int16)
+    assert np.array_equal(out, np.full(320, 25, dtype=np.int16))
+    assert speaker.audible  # judged before scaling, so the mic still closes
+
+
 def test_echo_guard_closes_mic_while_speaker_is_audible():
     """The robot's own voice never reaches VAD or STT."""
     speaker = SpeakerActivity(tail_secs=0.05)

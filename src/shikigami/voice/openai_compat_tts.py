@@ -61,8 +61,6 @@ class FreeTextVoiceOpenAITTSService(OpenAITTSService):
                 async for chunk in response.iter_bytes(self.chunk_size):
                     if chunk:
                         await self.stop_ttfb_metrics()
-                        yield TTSAudioRawFrame(
-                            chunk, OPENAI_SAMPLE_RATE, 1, context_id=context_id
-                        )
+                        yield TTSAudioRawFrame(chunk, OPENAI_SAMPLE_RATE, 1, context_id=context_id)
         except BadRequestError as exc:
             yield ErrorFrame(error=f"Unknown error occurred: {exc}")

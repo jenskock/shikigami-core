@@ -8,7 +8,6 @@ import numpy as np
 
 from ..state import EyeState, FrameState
 
-# Pupil / glint (RGB)
 _PUPIL = np.array([25, 22, 5], dtype=np.uint8)
 _GLINT = np.array([255, 255, 245], dtype=np.uint8)
 _BG = np.array([0, 0, 0], dtype=np.uint8)
@@ -34,7 +33,6 @@ def _circle_mask(h: int, w: int) -> np.ndarray:
     return (xx - cx) ** 2 + (yy - cy) ** 2 <= r2
 
 
-# cache circular masks by size
 _MASK_CACHE: dict[tuple[int, int], np.ndarray] = {}
 
 
@@ -67,10 +65,8 @@ def _fill_round_rect(
     if rw < 2 or rh < 2:
         return
     r = max(1, min(int(radius), rw // 2, rh // 2))
-    # center rectangle + side slabs
     img[y1i:y2i, x1i + r : x2i - r] = color
     img[y1i + r : y2i - r, x1i:x2i] = color
-    # corner circles
     yy, xx = np.ogrid[-r : r + 1, -r : r + 1]
     disk = xx * xx + yy * yy <= r * r
     corners = (
@@ -83,7 +79,6 @@ def _fill_round_rect(
         y0, y1c = cy - r, cy + r + 1
         x0, x1c = cx - r, cx + r + 1
         if y0 < 0 or x0 < 0 or y1c > h or x1c > w:
-            # clipped corner
             for dy in range(-r, r + 1):
                 for dx in range(-r, r + 1):
                     if dx * dx + dy * dy > r * r:
@@ -129,7 +124,6 @@ def _draw_one_eye(
     xx -= cx
     yy -= cy
 
-    # Rounded rectangle body.
     r = min(rx, ry) * max(0.05, min(1.0, eye.corner_radius))
     qx = np.abs(xx) - (rx - r)
     qy = np.abs(yy) - (ry - r)
@@ -137,10 +131,8 @@ def _draw_one_eye(
         np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0)) + np.minimum(np.maximum(qx, qy), 0.0) - r
     )
 
-    # Upper lid: a line through the eye, tilted by the brow angle.
     top_cov = max(0.0, min(1.0, eye.top_lid_coverage))
     lid_top = -ry + 2.0 * ry * top_cov + math.tan(math.radians(eye.top_lid_angle)) * xx
-    # Lower lid: flat, or arched up in the middle like a smiling cheek.
     bot_cov = max(0.0, min(1.0, eye.bottom_lid_coverage))
     curve = max(0.0, min(1.5, eye.bottom_lid_curve))
     bottom_mid = ry - 2.0 * ry * bot_cov
@@ -194,7 +186,6 @@ def _draw_one_eye(
 def _draw_heart(
     img: np.ndarray, cx: float, cy: float, size: float, color: tuple[int, int, int]
 ) -> None:
-    # two lobes + diamond — coarse but readable at 240px
     r = size * 0.42
     _fill_round_rect(
         img, cx - size * 0.75, cy - size * 0.35, cx - size * 0.05, cy + size * 0.35, r, color
@@ -228,8 +219,6 @@ def draw_frame_rgb(
         img = out
         img[:] = 0
 
-    # Two eyes around the centre, sized off the shorter side so the same
-    # frame fits a 240 px round display and the 480x560 dashboard panel.
     cx = width / 2.0
     cy = height / 2.0
     base = min(width, height)
@@ -262,7 +251,6 @@ def draw_frame_rgb(
 
 
 def _draw_zzz(img: np.ndarray, x: float, y: float, amp: float, t: float) -> None:
-    # simple floating Z marks
     for i, ch_off in enumerate((0.0, 0.35, 0.7)):
         ox = x + i * 10
         oy = y - i * 12 - (t * 18 + ch_off * 10) % 20

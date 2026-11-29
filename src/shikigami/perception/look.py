@@ -109,7 +109,7 @@ class Looker:
         self._llm = llm_cfg
         self._pcfg = perception_cfg
         self._ccfg = camera_cfg
-        self._view = view or (lambda: "unknown")  # () -> in_view string
+        self._view = view or (lambda: "unknown")
         self._persona = persona
         self._save_to = save_to
         self._client = client
@@ -134,7 +134,6 @@ class Looker:
         resp = await self._get_client().chat.completions.create(
             model=self.model,
             messages=messages,
-            # Hidden reasoning counts against this; 400 cut answers off mid-word.
             max_tokens=self._pcfg.look_max_tokens,
             temperature=0.2,
         )
@@ -156,7 +155,7 @@ class Looker:
         if self._save_to is not None:
             try:
                 self._save_to.parent.mkdir(parents=True, exist_ok=True)
-                self._save_to.write_bytes(jpeg)  # last snapshot, for debugging
+                self._save_to.write_bytes(jpeg)
             except OSError:
                 pass
         messages = build_messages(jpeg, question, view, self._persona)

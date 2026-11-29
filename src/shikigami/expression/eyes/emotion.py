@@ -97,17 +97,13 @@ def _brows(eye: EyeState, angle: float, gap: float = 1.0, tint=None) -> EmotionT
 
 
 def _presets() -> dict[Emotion, EmotionTarget]:
-    # Each face has to read at a glance on a 240 px round display, so every
-    # preset differs from the others in silhouette, not just by a few percent.
+    # Presets differ in silhouette so each reads at a glance on a 240 px display.
     return {
         Emotion.NEUTRAL: _sym(_eye(top=0.04, bottom=0.03)),
-        # Smiling arcs, no pupil: the cheek pushes the lower lid up in the middle.
         Emotion.HAPPY: _sym(
             _eye(width=1.05, height=0.95, corner=0.8, bottom=0.45, curve=1.0, pupil=0.0), 0.98
         ),
-        # Outer corners drop, eyes sink.
         Emotion.SAD: _brows(_eye(height=0.85, top=0.4, y=0.14, pupil=1.05), -17.0),
-        # Brows slam down towards the nose.
         Emotion.ANGRY: _brows(
             _eye(height=0.85, corner=0.4, top=0.42, bottom=0.1, pupil=0.85),
             21.0,
@@ -115,9 +111,7 @@ def _presets() -> dict[Emotion, EmotionTarget]:
             (255, 90, 70),
         ),
         Emotion.SURPRISED: _sym(_eye(height=1.25, corner=0.8, scale=1.08, pupil=0.6), 1.1),
-        # Heavy upper lids, sagging outer corners.
         Emotion.SLEEPY: _brows(_eye(width=1.05, height=0.8, top=0.62, y=0.1), -5.0, 0.97),
-        # One eye bigger than the other, like a tilted head.
         Emotion.CURIOUS: EmotionTarget(
             left=_eye(height=0.95, top=0.06, pupil=1.1),
             right=_eye(height=1.2, scale=1.08, pupil=1.15),
@@ -128,21 +122,17 @@ def _presets() -> dict[Emotion, EmotionTarget]:
             0.98,
             (255, 150, 200),
         ),
-        # One brow down, the other eye wide.
         Emotion.CONFUSED: EmotionTarget(
             left=_eye(height=0.9, top=0.32, angle=-11.0, pupil=0.9),
             right=_eye(height=1.15, scale=1.05, pupil=0.9),
             gap=1.04,
         ),
-        # Tall, narrow, pinpoint pupils, eyes apart.
         Emotion.SCARED: _sym(
             _eye(width=0.85, height=1.2, corner=0.75, scale=0.94, pupil=0.45), 1.16
         ),
-        # A narrow, level slit.
         Emotion.FOCUSED: _sym(
             _eye(height=0.75, corner=0.35, top=0.26, bottom=0.2, pupil=0.9), 0.93
         ),
-        # A smirk: one brow down, both cheeks up.
         Emotion.MISCHIEVOUS: EmotionTarget(
             left=_eye(height=0.9, top=0.36, bottom=0.24, curve=0.6, angle=15.0),
             right=_eye(height=0.95, top=0.1, bottom=0.3, curve=0.6, angle=-4.0),
@@ -258,7 +248,6 @@ def from_valence_arousal(valence: float, arousal: float) -> EmotionTarget:
         da = (a - ea) * 2.0
         dist2 = dv * dv + da * da
         weights[emo.value] = 1.0 / (dist2 + 0.05)
-    # Keep top-3 for a sharp blend
     top = sorted(weights.items(), key=lambda kv: kv[1], reverse=True)[:3]
     return blend_emotions(dict(top))
 

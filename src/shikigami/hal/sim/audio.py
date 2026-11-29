@@ -41,7 +41,8 @@ def resolve_input_device(sd, index: int | None) -> int:
 
 
 def resolve_output_device(sd, index: int | None) -> int:
-    """sounddevice output index. ``None`` prefers a MacBook speaker over an external DAC."""
+    """sounddevice output index. ``None`` prefers a MacBook speaker over an external DAC,
+    and on the Pi the Robot HAT speaker (I2S ``hifiberry-dac``) over HDMI / headphones."""
     if index is not None:
         return int(index)
     for i, device in enumerate(sd.query_devices()):
@@ -49,6 +50,8 @@ def resolve_output_device(sd, index: int | None) -> int:
             continue
         name = device["name"].lower()
         if "macbook" in name and ("lautsprecher" in name or "speaker" in name):
+            return i
+        if "hifiberry" in name:
             return i
     info = sd.query_devices(kind="output")
     return int(info["index"])

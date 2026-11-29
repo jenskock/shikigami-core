@@ -19,7 +19,6 @@ class SimSensors(Sensors):
         self._distance = 80.0
 
     async def read(self) -> SensorReading:
-        # random walk around ~80 cm, clamped to plausible sensor range
         self._distance += self._rng.uniform(-6.0, 6.0)
         self._distance = min(300.0, max(5.0, self._distance))
         return SensorReading(

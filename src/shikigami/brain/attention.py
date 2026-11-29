@@ -39,9 +39,9 @@ class AttentionPolicy:
         cfg: AttentionConfig,
         kv: KV,
         *,
-        notice: Callable[[str], Awaitable[bool]],  # start a proactive turn; False = not now
-        can_speak: Callable[[], bool],  # pipeline idle and nobody talking
-        last_turn: Callable[[], float],  # monotonic end of the last conversation turn
+        notice: Callable[[str], Awaitable[bool]],
+        can_speak: Callable[[], bool],
+        last_turn: Callable[[], float],
         emote: Callable[[str], Awaitable[None]],
         clock: Callable[[], float] = time.time,  # wall clock: cooldowns survive restarts
         mono: Callable[[], float] = time.monotonic,
@@ -57,9 +57,7 @@ class AttentionPolicy:
         self._mono = mono
         self._log = log or logging.getLogger("shikigami.attention")
         self.quiet_until = 0.0  # wall clock
-        self._last_line = -1e9  # monotonic time of our last proactive line
-
-    # -- quiet mode -------------------------------------------------------------------
+        self._last_line = -1e9
 
     def set_quiet(self, minutes: float | None) -> None:
         """Be quiet for ``minutes`` (None = default); 0 = talk again."""
@@ -71,8 +69,6 @@ class AttentionPolicy:
     @property
     def quiet(self) -> bool:
         return self._clock() < self.quiet_until
-
-    # -- events -----------------------------------------------------------------------
 
     async def on_event(self, event: Any) -> None:
         """Bus handler for person_arrived / person_left."""
@@ -88,11 +84,11 @@ class AttentionPolicy:
         last = float(self._kv.get_value(key) or 0)
         now = self._clock()
         if now - last < self._cfg.greet_cooldown_h * 3600:
-            await self._emote("happy")  # seen recently: a happy look, no speech
+            await self._emote("happy")
             return
         why = self._why_not_speak()
         if why == "talking":
-            self._kv.set_value(key, str(now))  # already interacting: counts as greeted
+            self._kv.set_value(key, str(now))
             await self._emote("happy")
             return
         if why is None and await self._say(
@@ -101,7 +97,7 @@ class AttentionPolicy:
             self._kv.set_value(key, str(now))
             self._log.info("greeting %s", name)
             return
-        await self._emote("happy")  # quiet / not a good moment: greet with the eyes
+        await self._emote("happy")
 
     async def _unknown_arrived(self) -> None:
         await self._emote("curious")
@@ -118,8 +114,6 @@ class AttentionPolicy:
             self._kv.set_value("asked:unknown", str(now))
             self._log.info("asking an unknown face who they are")
 
-    # -- gates ------------------------------------------------------------------------
-
     def _why_not_speak(self) -> str | None:
         """None = may speak now; else the reason (for logs and the 'talking' case)."""
         if not self._cfg.proactive:
@@ -131,8 +125,7 @@ class AttentionPolicy:
         if last_turn and mono - last_turn < self._cfg.busy_window_s:
             return "talking"
         if not self._can_speak():
-            # A turn in flight, someone speaking, or the pipeline not up yet. Not
-            # "talking": that would mark them greeted without a word at startup.
+            # Not "talking": that would mark them greeted without a word at startup.
             return "busy"
         if mono - self._last_line < self._cfg.min_gap_s:
             return "too soon"

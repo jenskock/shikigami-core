@@ -160,8 +160,6 @@ class ThreadedCamera(Camera):
         if dashboard is not None:
             self._preview_buf = np.zeros((dashboard.CAM_H, dashboard.CAM_W, 3), dtype=np.uint8)
 
-    # -- subclass hooks ---------------------------------------------------------------
-
     @abc.abstractmethod
     def _open(self) -> None:
         """Open the source; raise with a helpful message if it cannot."""
@@ -172,8 +170,6 @@ class ThreadedCamera(Camera):
 
     @abc.abstractmethod
     def _close(self) -> None: ...
-
-    # -- lifecycle --------------------------------------------------------------------
 
     async def start(self) -> None:
         try:
@@ -231,8 +227,6 @@ class ThreadedCamera(Camera):
             with self._lock:
                 self._seq += 1
                 self._latest = Frame(main=main, lores=lores, seq=self._seq, t=now)
-
-    # -- consumers --------------------------------------------------------------------
 
     def latest(self) -> Frame | None:
         with self._lock:

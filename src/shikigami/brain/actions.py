@@ -31,6 +31,7 @@ class ActionType(StrEnum):
     REMEMBER = "remember"
     IDLE = "idle"
     QUIET = "quiet"
+    SLEEP = "sleep"
 
 
 class MoveAction(BaseModel):
@@ -50,7 +51,7 @@ class SayAction(BaseModel):
 
 class EmoteAction(BaseModel):
     type: Literal[ActionType.EMOTE] = ActionType.EMOTE
-    name: str = "neutral"  # models sometimes omit name; neutral is the honest default
+    name: str = "neutral"
 
 
 class RememberAction(BaseModel):
@@ -69,8 +70,14 @@ class QuietAction(BaseModel):
     minutes: float | None = None  # None = default; 0 = may speak up again
 
 
+class SleepAction(BaseModel):
+    """Lie down, let the servos go limp and power the robot off (guarded in the app)."""
+
+    type: Literal[ActionType.SLEEP] = ActionType.SLEEP
+
+
 Action = Annotated[
-    MoveAction | SayAction | EmoteAction | RememberAction | IdleAction | QuietAction,
+    MoveAction | SayAction | EmoteAction | RememberAction | IdleAction | QuietAction | SleepAction,
     Field(discriminator="type"),
 ]
 ACTION_ADAPTER: TypeAdapter[Action] = TypeAdapter(Action)
@@ -101,7 +108,6 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "wag",
                             "look_at",
                             "stop",
-                            # Picrawler / SunFounder named actions (via play_action)
                             "dance",
                             "wave",
                             "push_up",
@@ -218,6 +224,21 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                     }
                 },
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sleep",
+            "description": (
+                "Go to sleep: your body rests and you switch yourself off. Call it when "
+                "the human tells you to go to sleep or switch off, in any wording, e.g. "
+                '"Zeit zu schlafen", "geh ins Bett", "schalt dich aus", "fahr runter", '
+                '"gute Nacht, Kogane", "mach Feierabend". Never when they only talk about '
+                "sleep, say they are tired themselves, or want you quiet (that is quiet). "
+                "Say a short good night first."
+            ),
+            "parameters": {"type": "object", "properties": {}},
         },
     },
 ]

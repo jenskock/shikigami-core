@@ -22,9 +22,7 @@ from ..brain.actions import TOOL_SCHEMAS, Action, parse_tool_call
 
 STOP_TOOL_NAME = "stop_running_tools"
 
-# Vision tools return data, unlike body tools. look always runs the LLM again so it
-# can retell what it saw; remember/forget_face only on failure, so the robot can say
-# honestly what went wrong ("Ich seh grad kein Gesicht").
+# Vision tools return data: on failure the LLM runs again to say what went wrong.
 VisionTool = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
 VISION_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -86,8 +84,7 @@ def speak_frame(text: str) -> TTSSpeakFrame:
 def build_tool_schemas(hooks: ToolHooks) -> list[FunctionSchema]:
     """One schema per body tool, plus stop_running_tools for long move/idle."""
 
-    # tool_call_id -> (tool name, task). Body tools keep running when the user
-    # talks over the bot; only stop_running_tools or failure ends them.
+    # tool_call_id -> (tool name, task)
     running: dict[str, tuple[str, asyncio.Task]] = {}
     stopped: set[str] = set()
 
@@ -109,8 +106,6 @@ def build_tool_schemas(hooks: ToolHooks) -> list[FunctionSchema]:
                 finally:
                     running.pop(call_id, None)
                     stopped.discard(call_id)
-                # Actuators are not data tools: no follow-up completion — unless the
-                # response had no words at all, then once, so the robot speaks.
                 await params.result_callback(
                     {"ok": True},
                     properties=FunctionCallResultProperties(run_llm=_needs_words(hooks, params)),
@@ -203,8 +198,6 @@ def _needs_words(hooks, params: FunctionCallParams) -> bool:
 def _vision_handler(vision_tool: VisionTool, hooks):
     @tool_options(cancel_on_interruption=False)
     async def handler(params: FunctionCallParams) -> None:
-        # Count as a running tool like body tools, so the turn stays open while a
-        # look (1-3 s) or an enrollment runs.
         turn = hooks.tool_enter()
         try:
             await _vision_call(vision_tool, hooks, params)
@@ -220,9 +213,7 @@ async def _vision_call(vision_tool: VisionTool, hooks, params: FunctionCallParam
     except Exception as exc:
         _log.warning("tool %s failed: %s", params.function_name, exc)
         result = {"ok": False, "error": str(exc)}
-    # "say": the tool already has the spoken answer (look) — speak it here instead
-    # of a second completion, which often answered with only an emote. Otherwise
-    # the reply was already spoken on success; on failure the LLM says what failed.
+    # look already has the spoken answer; a second completion often only emoted.
     say = str(result.pop("say", "") or "").strip()
     if say:
         await params.llm.push_frame(speak_frame(say))

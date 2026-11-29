@@ -16,22 +16,19 @@ class SimState:
         self.mic: str = ""
         self.mic_level: float = 0.0
         self.mic_muted: bool = False
-        self.gaze_x: float = 0.0  # -1..1, drives eye look (from look_at / face tracker)
+        self.gaze_x: float = 0.0
         self.gaze_y: float = 0.0
-        # Body / servo telemetry (picrawler soft or real, when published by Motion).
         self.servo_angles: list[float] = []
         self.servo_labels: list[str] = []
         self.leg_coords: list[list[float]] = []
-        # World pose on the floor (mm / deg) — BODY view translates the stick figure.
+        # World pose on the floor (mm / deg)
         self.body_x: float = 0.0
         self.body_y: float = 0.0
         self.body_yaw_deg: float = 0.0
-        # Everything the BODY view draws, replaced as one object per pose so the
-        # view never reads half of one frame and half of the next.
+        # Replaced whole per pose so the view never mixes two frames.
         self.body_pose: object | None = None
-        # SoftPicrawler animation pace multiplier (1.0 = the robot's own speed).
         self.playback_speed: float = 1.0
-        self.tool_log: list[str] = []  # dashboard TOOLS panel (newest last)
+        self.tool_log: list[str] = []
 
     def append_tool(self, line: str) -> None:
         text = line.strip()

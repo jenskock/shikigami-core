@@ -220,7 +220,6 @@ class _SoundInput(BaseInputTransport):
         self._mute = mute
         self._on_level = on_level
         self._log = log
-        # Set when the echo guard is on: the mic is closed while this is audible.
         self._speaker = speaker
         self._stream: Any = None
 
@@ -308,11 +307,13 @@ class _SoundOutput(BaseOutputTransport):
         device: int,
         log: logging.Logger,
         speaker: SpeakerActivity,
+        volume: float = 1.0,
     ) -> None:
         super().__init__(params)
         self._device = device
         self._log = log
         self._speaker = speaker
+        self._volume = min(max(float(volume), 0.0), 1.0)
         self._playout: Playout | None = None
         self._stream: Any = None
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="shikigami-speaker")
@@ -324,6 +325,8 @@ class _SoundOutput(BaseOutputTransport):
         samples = np.frombuffer(audio, dtype=np.int16)
         if samples.size and int(np.abs(samples.astype(np.int32)).max()) > _AUDIBLE_PEAK:
             self._speaker.mark()
+        if self._volume < 1.0 and samples.size:
+            return (samples.astype(np.float32) * self._volume).astype(np.int16).tobytes()
         return audio
 
     async def start(self, frame: StartFrame) -> None:
@@ -368,8 +371,6 @@ class _SoundOutput(BaseOutputTransport):
         self._executor.shutdown(wait=False)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
-        # Speech already queued for the device would otherwise play on after
-        # the user has cut in.
         if isinstance(frame, InterruptionFrame) and self._playout is not None:
             self._playout.clear()
         await super().process_frame(frame, direction)
@@ -403,8 +404,10 @@ class SounddeviceTransport(BaseTransport):
         log: logging.Logger | None = None,
         echo_guard: bool = True,
         echo_tail_secs: float = 0.3,
+        speaker_volume: float = 1.0,
     ) -> None:
         super().__init__()
+        self._speaker_volume = speaker_volume
         self._log = log or logging.getLogger("shikigami.voice.audio")
         sd = _require_sounddevice()
         self._in_index = resolve_input_device(sd, mic_device) if audio_in else 0
@@ -451,5 +454,6 @@ class SounddeviceTransport(BaseTransport):
                 device=self._out_index,
                 log=self._log,
                 speaker=self.speaker,
+                volume=self._speaker_volume,
             )
         return self._output

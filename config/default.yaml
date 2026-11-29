@@ -17,18 +17,25 @@ llm:
 stt:
   base_url: "" # OpenAI-compatible /audio/transcriptions; defaults to llm.base_url when empty
   api_key: ""
-  model: "mistral/voxtral-mini-latest" # requesty STT; local: Systran/faster-whisper-medium via make setup-whisper
+  model: "mistral/voxtral-small-transcribe-3-0" # requesty STT; local: Systran/faster-whisper-medium via make setup-whisper
+  language: "de" # a hint only: unclear audio can still come back as English sound-alikes
   timeout_s: 30
   enabled: true # mic on by default for `uv run sim`; --text-input to type instead
 
 tts:
   # piper-http keeps the GPL Piper binary out of this process. OpenAI/Requesty is optional.
-  provider: "piper-http" # openai | piper-http | none. "piper" is refused (in-process GPL).
-  base_url: "http://jesktop:5000" # `make setup-piper` — Mac local piper: http://127.0.0.1:5000
+  provider: "openai" # openai | piper-http | none. "piper" is refused (in-process GPL).
+  base_url: "https://router.eu.requesty.ai/v1" # piper-http: http://jesktop:5000 (`make setup-piper`)
   api_key: ""
-  # provider=openai: Requesty model id. VoiceDesign wants a free-text description in voice.
-  model: "deepinfra/Qwen/Qwen3-TTS-VoiceDesign"
-  voice: "A calm adult German voice, medium-low pitch, even and slightly monotone, precise crisp articulation, measured steady pace, neutral and synthetic-sounding, like a friendly machine assistant"
+  # provider=openai: Requesty model id. gpt-4o-mini-tts takes a preset voice name;
+  # deepinfra/Qwen/Qwen3-TTS-VoiceDesign takes a free-text description instead.
+  model: "openai/gpt-4o-mini-tts"
+  voice: "coral"
+  # provider=openai with openai/gpt-4o-mini-tts: speaking style. Without it the model
+  # guesses the language per sentence and reads short or mixed lines with an English
+  # accent. Override with TTS_INSTRUCTIONS in .env; "" sends none.
+  instructions: "Sprich immer Deutsch, mit natürlicher deutscher Aussprache, auch bei englischen Wörtern und Namen. Du bist Kogane, ein kleines, fröhliches, etwas tollpatschiges Wesen: warm, verspielt, neugierig. Sprich zügig und flüssig wie in einem lockeren Gespräch unter Freunden, mit lebhafter Betonung und kurzen Pausen."
+  speed: 1.6 # openai TTS playback speed (0.25..4.0); gpt-4o-mini-tts honours it. null = 1.0
   piper_voice: "" # unused by the app; the setup script picks the server voice
   response_format: "wav" # piper-http returns WAV. openai TTS in Pipecat is PCM at 24 kHz.
   timeout_s: 30
@@ -61,6 +68,7 @@ sim:
   vad_listen_s: 3.0 # unused; the pipeline listens continuously
   mic_device: null # sounddevice device index, null = default input
   speaker_device: null # null = prefer MacBook speakers (avoids silent external DACs like D10s)
+  speaker_volume: 1.0 # 0..1 software playback volume
   mic_gain: 8.0 # software gain on capture (MacBook speech is often only peak ~150–400)
   sample_rate: 16000 # WAV/STT rate; capture uses the device's native rate (often 48 kHz)
   input: "mic" # text | mic
@@ -76,6 +84,16 @@ camera:
   pi_profile: true # webcam/file: crop+resize to the Pi streams and cap fps (false = native)
   flip: none # none | h | v | both
   snapshot_max_side: 768
+
+# Live camera in the browser, served by the running service (the camera can only be
+# opened by one process). Page /, MJPEG /stream.mjpg, /snapshot.jpg, /status.json.
+webcam:
+  enabled: false
+  host: 127.0.0.1 # "" = whole LAN, IPv4 + IPv6 (no login — trusted network only); 0.0.0.0 = IPv4 only
+  port: 8080
+  fps: 10 # stream rate cap; nothing is encoded while nobody watches
+  max_side: 960
+  quality: 75
 
 perception:
   track_faces: true # camera: look at detected faces, publish face_seen/face_lost
@@ -111,7 +129,22 @@ reflexes:
   hz: 20 # fast local loop, no network
   obstacle_cm: 25 # stop when something is closer than this
   touch_react: true
-  emote_gestures: true # a small body gesture goes with each face (never walking)
+  emote_gestures: true # strong faces (happy, surprised, sad, …) get a small body gesture (never walking)
+  gesture_cooldown_s: 20 # at most one emote gesture per this many seconds; same face twice = none
+
+# PiCrawler ultrasonic distance sensor (Robot HAT). Feeds reflexes.obstacle_cm; walking
+# forward stops when something is closer. Real robot only — the sim fakes a distance.
+ultrasonic:
+  enabled: true
+  trig: D2
+  echo: D3
+  hz: 10
+  max_cm: 300 # farther readings are dropped as unreliable
+
+power:
+  # Sleep intent ("Zeit zu schlafen", "schalt dich aus", ...): servos to 0°, limp, then `sudo -n shutdown -h now`.
+  # false = rest the body and only log the shutdown (never power off a dev Mac).
+  allow_shutdown: false
 
 memory:
   path: "data/memory.sqlite3"

@@ -19,11 +19,9 @@ import numpy as np
 from .body_view import BodyView
 from .state import SimState
 
-# How often the dedicated Qt pump runs. Keystrokes only appear when processEvents
-# runs — it must not wait on the ~20 Hz reflex/camera tick.
+# Keystrokes only appear when processEvents runs, so it gets its own faster pump.
 _PUMP_DT_S = 0.01
 
-# Device face framebuffer (OLED-sim). Eyes render into this 1:1; UI only displays it.
 FACE_W, FACE_H = 480, 560
 CAM_W, CAM_H = 400, 225
 
@@ -171,7 +169,6 @@ class SimDashboard:
             root.setContentsMargins(16, 16, 16, 16)
             root.setSpacing(12)
 
-            # Face — exact device pixels, centered in panel
             face_panel = QFrame()
             face_panel.setObjectName("panel")
             face_panel.setFixedWidth(FACE_W + 32)
@@ -191,7 +188,6 @@ class SimDashboard:
             face_l.addStretch(1)
             root.addWidget(face_panel, 0)
 
-            # Stats + tools + input
             side = QFrame()
             side.setObjectName("panel")
             side.setMinimumWidth(300)
@@ -265,7 +261,6 @@ class SimDashboard:
             side_l.addWidget(quit_btn)
             root.addWidget(side, 1)
 
-            # Body + camera stacked on the right
             right = QVBoxLayout()
             right.setSpacing(12)
 
@@ -287,7 +282,7 @@ class SimDashboard:
             speed.setObjectName("speed")
             for label, value in (("0.25×", 0.25), ("0.5×", 0.5), ("1×", 1.0), ("2×", 2.0)):
                 speed.addItem(label, value)
-            speed.setCurrentIndex(2)  # 1×
+            speed.setCurrentIndex(2)
             speed.currentIndexChanged.connect(self._on_playback_speed)
             self._speed_combo = speed
             body_header.addWidget(speed, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -340,8 +335,6 @@ class SimDashboard:
         try:
             while not self._closed and self._app is not None:
                 self.pump()
-                # SoftPicrawler publishes poses on a worker thread; sync here so
-                # interpolated frames paint even when the reflex loop is slower.
                 st = self.state
                 if st is not None:
                     self._sync_body(st)
@@ -402,7 +395,6 @@ class SimDashboard:
             if self._mic_bar_muted is not muted:
                 self._mic_bar_muted = muted
                 self._mic_bar.setObjectName("muted" if muted else "")
-                # Re-polish so #muted stylesheet applies without recreating the bar.
                 self._mic_bar.style().unpolish(self._mic_bar)
                 self._mic_bar.style().polish(self._mic_bar)
         self._sync_mute_button(muted)
@@ -419,7 +411,6 @@ class SimDashboard:
             return
         self._tools_len = n
         text = "\n".join(lines) if lines else ""
-        # Preserve manual scroll unless the user is already at the bottom.
         bar = view.verticalScrollBar()
         at_bottom = bar is None or bar.value() >= bar.maximum() - 4
         view.setPlainText(text)

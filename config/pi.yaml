@@ -1,0 +1,22 @@
+# Raspberry Pi / PiCrawler overlay, merged over config/default.yaml.
+# Used on the robot via SHIKIGAMI_CONFIG=config/pi.yaml (scripts/deploy.sh sets it).
+# No display attached yet: no face or preview window, everything runs headless
+# over ssh. Camera, face tracking and recognition stay on.
+backend: picrawler # real SunFounder Picrawler; falls back to SoftPicrawler without the libs
+log_level: INFO
+
+sim:
+  window: false # no Qt face window (headless)
+  camera_preview: false # no preview window; perception still tracks faces
+  input: mic # voice in via the Pi mic; --text-input switches to typed text
+  # The Robot HAT feeds Pi, 12 servos and the speaker amp from one 5 V regulator;
+  # loud speech while standing dipped it into under-voltage once. Lower = less
+  # current, but at 0.5 the servos drowned out speech during gestures.
+  speaker_volume: 1.0
+
+webcam:
+  enabled: true
+  host: "" # all interfaces, IPv4 + IPv6 — the FritzBox name resolves to both (no login)
+
+power:
+  allow_shutdown: true # sleep intent powers the Pi off (sudoers rule from setup-pi.sh)

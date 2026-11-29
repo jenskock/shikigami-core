@@ -18,6 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .kinematics import (
+    SERVO_MAX_DPS,
     feet_world,
     keyframe_secs,
     leg_chain_local,
@@ -484,9 +485,6 @@ class SoftPicrawler:
         self.pin_list = list(pin_list or self.PIN_LIST)
         self.move_list = MoveList()
         self.move_list_add: dict[str, list] = {"my action": None}  # type: ignore[dict-item]
-        # Built once, like the real library: do_step("stand") replays these frames
-        # and does not touch move_list.z_current, so the first gait after it
-        # stands up again — the robot does that too.
         self.step_list = {
             "stand": self.move_list["stand"],
             "sit": self.move_list["sit"],
@@ -495,15 +493,12 @@ class SoftPicrawler:
         self.current_coord = [[60.0, 0.0, -30.0] for _ in range(4)]
         self.coord_temp = [[60.0, 0.0, -30.0] for _ in range(4)]
         self.servo_positions = list(init_angles) if init_angles is not None else [0.0] * 12
+        self.max_dps = SERVO_MAX_DPS  # robot_hat Robot.max_dps
         self.offset = [0.0] * 12
-        self.realtime = bool(realtime)  # play keyframes at the robot's speed; False = snap
+        self.realtime = bool(realtime)
         self.on_pose: Callable[[], None] | None = None
-        # Live multiplier from SimState.playback_speed (dashboard Speed control).
         self.get_playback_speed: Callable[[], float] | None = None
-        # Body-view sample rate while interpolating between gait keyframes.
         self.display_hz = 30.0
-        # Per leg, for the keyframe in progress: lifted at its start or end (swing),
-        # and whether its joints hit a limit.
         self.swing: list[bool] = [False] * 4
         self.clamped: list[bool] = [False] * 4
 

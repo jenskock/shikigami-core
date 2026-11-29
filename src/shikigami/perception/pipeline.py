@@ -24,13 +24,13 @@ from .detectors import Detection, Detector
 from .people import PeopleTracker, PersonView, largest_face
 
 CAT_STABLE_FRAMES = 3  # a cat must be detected this many cycles in a row to count
-ENROLL_SPACING_S = 0.15  # min time between enrollment samples (different frames/poses)
+ENROLL_SPACING_S = 0.15
 
 
 @dataclass(frozen=True)
 class PerceptionResult:
-    seq: int  # camera frame seq this came from
-    t: float  # capture time (monotonic)
+    seq: int
+    t: float
     detections: tuple[Detection, ...] = field(default_factory=tuple)
     detect_ms: float = 0.0
     people: tuple[PersonView, ...] = field(default_factory=tuple)
@@ -105,7 +105,7 @@ class EnrollRequest:
     deadline: float
     embeddings: list[np.ndarray] = field(default_factory=list)
     track_id: int | None = None
-    reason: str | None = None  # why it failed / why the last frame was skipped
+    reason: str | None = None
     last_t: float = float("-inf")
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -149,8 +149,7 @@ class Perception:
         self._cat_streak = self._cat_streak + 1 if cats else 0
         people: list[PersonView] = []
         events: list[tuple[str, dict]] = []
-        # People + enrollment have their own lock: recognition can take ~50 ms on the Pi
-        # and must not block readers of latest() / drain_events() on the asyncio side.
+        # Recognition takes ~50 ms on the Pi and must not block latest() readers.
         with self._people_lock:
             if self.people is not None:
                 people, events = self.people.update(faces, frame.main, now)
@@ -171,15 +170,11 @@ class Perception:
         self.stats["detect_ms_avg"] = avg + (ms - avg) / min(n, 50)
         return res
 
-    # -- events -----------------------------------------------------------------------
-
     def drain_events(self) -> list[tuple[str, dict]]:
         with self._lock:
             out = list(self._events)
             self._events.clear()
         return out
-
-    # -- enrollment -------------------------------------------------------------------
 
     def request_enroll(self, samples: int = 5, timeout: float = 4.0) -> EnrollRequest:
         req = EnrollRequest(samples=samples, deadline=time.monotonic() + timeout)

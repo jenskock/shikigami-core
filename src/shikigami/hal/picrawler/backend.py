@@ -7,6 +7,7 @@ camera/audio/expression/dashboard so development stays device-faithful.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -20,10 +21,12 @@ from ..sim.dashboard import SimDashboard
 from ..sim.expression import SimExpression
 from ..sim.sensors import SimSensors
 from ..sim.state import SimState
+from .battery import BatteryMonitor, robot_hat_volts
 from .motion import PicrawlerMotion
 from .soft import SoftPicrawler
+from .ultrasonic import UltrasonicReader, robot_hat_reader
 
-try:  # guarded: only importable on a Pi with SunFounder libs installed
+try:
     from picrawler import Picrawler  # type: ignore
 
     _HAS_PICRAWLER = True
@@ -32,11 +35,14 @@ except ImportError:  # pragma: no cover - depends on host
     _HAS_PICRAWLER = False
 
 INSTALL_HINT = (
-    "picrawler backend requires SunFounder libs on Raspberry Pi OS: "
-    "pip install picrawler robot_hat vilib (https://docs.sunfounder.com)"
+    "picrawler backend requires the SunFounder libs on the Pi: "
+    "uv pip install 'robot-hat @ git+https://github.com/sunfounder/robot-hat.git@v2.0' "
+    "'picrawler @ git+https://github.com/sunfounder/picrawler.git' pyaudio "
+    "(neither is on PyPI in a compatible combo; picrawler needs robot_hat's Robot class "
+    "and utils.reset_mcu, which only the robot-hat v2.0 branch has)"
 )
 
-# default leg pin layout for PiCrawler (BCM); adjust for your wiring
+# BCM pins; adjust for your wiring
 DEFAULT_PINS = SoftPicrawler.PIN_LIST
 
 
@@ -57,8 +63,6 @@ class PicrawlerExpression(Expression):
         self._log.info("[picrawler] emote %s", name)
         if self._inner is not None:
             await self._inner.emote(name)
-            return
-        raise NotImplementedError("map emote() to LED/buzzer via robot_hat")
 
     async def set_mood(self, mood: str) -> None:
         self._log.info("[picrawler] mood=%s", mood)
@@ -75,24 +79,63 @@ class PicrawlerExpression(Expression):
 
 
 class PicrawlerSensors(Sensors):
-    def __init__(self, inner: Sensors | None = None) -> None:
+    def __init__(
+        self,
+        inner: Sensors | None = None,
+        ultrasonic: UltrasonicReader | None = None,
+        battery: BatteryMonitor | None = None,
+    ) -> None:
         self._inner = inner
+        self.ultrasonic = ultrasonic
+        self.battery = battery
 
     async def read(self) -> SensorReading:
         if self._inner is not None:
             return await self._inner.read()
-        raise NotImplementedError("map SensorReading to picrawler ultrasonic/IMU")
+        reading = SensorReading()
+        if self.ultrasonic is not None:
+            reading.distance_cm = self.ultrasonic.distance_cm()
+        if self.battery is not None:
+            reading.battery_v = self.battery.volts
+            reading.battery_pct = self.battery.percent
+        return reading
+
+
+def _make_battery(log: logging.Logger) -> BatteryMonitor | None:  # pragma: no cover - Pi
+    try:
+        read_volts = robot_hat_volts()
+    except Exception as exc:
+        log.warning("battery reading off: %s", exc)
+        return None
+    return BatteryMonitor(read_volts, log=logging.getLogger("shikigami.battery"))
+
+
+def _make_ultrasonic(cfg, log: logging.Logger) -> UltrasonicReader | None:  # pragma: no cover
+    ucfg = cfg.ultrasonic
+    if not ucfg.enabled:
+        return None
+    try:
+        read_cm = robot_hat_reader(ucfg.trig, ucfg.echo)
+    except Exception as exc:
+        log.warning("ultrasonic off (%s/%s): %s", ucfg.trig, ucfg.echo, exc)
+        return None
+    log.info("ultrasonic: trig=%s echo=%s @ %.0f Hz", ucfg.trig, ucfg.echo, ucfg.hz)
+    return UltrasonicReader(
+        read_cm, hz=ucfg.hz, max_cm=ucfg.max_cm, log=logging.getLogger("shikigami.ultrasonic")
+    )
 
 
 class PicrawlerHAL(HAL):
     """Real Picrawler on Pi; SoftPicrawler + sim chrome when libs are missing."""
+
+    _stand_on_start = False
+    _sensor_readers: list[UltrasonicReader | BatteryMonitor] = []
 
     def __init__(self, cfg) -> None:
         log = logging.getLogger("shikigami.picrawler")
         soft = not _HAS_PICRAWLER
         if soft:
             log.info("SunFounder picrawler not installed — using SoftPicrawler")
-            # Keyframes play at the robot's own servo speed, sampled at 30 Hz.
             crawler: Any = SoftPicrawler(DEFAULT_PINS, realtime=True)
             crawler.display_hz = 30.0
             eyes_cfg = EyesConfig.from_mapping(cfg.eyes.model_dump()).apply_personality()
@@ -128,7 +171,6 @@ class PicrawlerHAL(HAL):
             )
             return
 
-        # Real device path
         assert Picrawler is not None
         try:
             crawler = Picrawler(DEFAULT_PINS)
@@ -138,11 +180,34 @@ class PicrawlerHAL(HAL):
         self.state = None
         self.dashboard = None
         motion = PicrawlerMotion(crawler, log, state=None)
+        sensors = PicrawlerSensors(
+            ultrasonic=_make_ultrasonic(cfg, log), battery=_make_battery(log)
+        )
         super().__init__(
             backend="picrawler",
             motion=motion,
             camera=make_camera(cfg, on_robot=True, log=log),
             audio=SimAudio.from_sim_config(cfg.sim, log=log),
-            sensors=PicrawlerSensors(),
+            sensors=sensors,
             expression=PicrawlerExpression(log),
         )
+        self._sensor_readers = [r for r in (sensors.ultrasonic, sensors.battery) if r is not None]
+        # Picrawler() leaves every servo at 0°, which looks switched off.
+        self._stand_on_start = True
+        self._log = log
+
+    async def start(self) -> None:
+        await super().start()
+        for reader in self._sensor_readers:
+            reader.start()
+        if not self._stand_on_start:
+            return
+        try:
+            await self.motion.stand()
+        except Exception as exc:  # pragma: no cover - Pi hardware
+            self._log.warning("could not stand up after start: %s", exc)
+
+    async def stop(self) -> None:
+        for reader in self._sensor_readers:
+            await asyncio.to_thread(reader.stop)
+        await super().stop()
