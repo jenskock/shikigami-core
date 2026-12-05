@@ -50,10 +50,20 @@ def hal_speed_to_sdk(speed: float) -> int:
     return int(max(0.0, min(1.0, float(speed))) * 100)
 
 
+# SunFounder's gaits and gestures start from one of these two uneven shapes (two legs
+# sideways, two at 45°), picked by ``stand_position``.
 _STAND_SHAPES = (
     [[45.0, 45.0, -50.0], [45.0, 0.0, -50.0], [45.0, 0.0, -50.0], [45.0, 45.0, -50.0]],
     [[45.0, 0.0, -50.0], [45.0, 45.0, -50.0], [45.0, 45.0, -50.0], [45.0, 0.0, -50.0]],
 )
+# Idle stand: all four legs at 45° (every coxa at 0°). Before an SDK move the legs are
+# stepped into the gait shape, and back into this X afterwards.
+_IDLE_STAND = [[45.0, 45.0, -50.0] for _ in range(4)]
+_STAND_Z = -50.0
+_STEP_LIFT_Z = -30.0  # foot height while a leg is carried to its new spot
+_STEP_SPEED = 60
+_REST_HEIGHT_MM = 30.0  # rest pose: feet this far below the hips (standing = 50)
+_REST_SPEED = 20
 
 _GAIT_FRAMES = {"forward": 7, "backward": 7, "turn left": 6, "turn right": 6}
 # The dance has 871 keyframes: at speed 50 it takes seven minutes.
@@ -99,8 +109,10 @@ class PicrawlerMotion(Motion):
         crawler: _CrawlerLike,
         log: logging.Logger,
         state: SimState | None = None,
+        rest_height_mm: float = _REST_HEIGHT_MM,
     ) -> None:
         self._c = crawler
+        self._rest_z = -float(rest_height_mm)
         self._log = log
         self._state = state
         self._moving = False
@@ -209,13 +221,49 @@ class PicrawlerMotion(Motion):
             heading=name,
         )
 
+    def _standing(self) -> bool:
+        coords = self._c.current_step_all_leg_value()
+        return len(coords) == 4 and all(abs(leg[2] - _STAND_Z) < 3.0 for leg in coords)
+
+    def _place_legs(self, target: list[list[float]], speed: int = _STEP_SPEED) -> None:
+        """While standing, carry each leg whose foot is elsewhere to ``target``, one at a time.
+
+        The foot is lifted for the move, so nothing drags. Does nothing unless standing.
+        """
+        if not self._standing():
+            return
+        current = [list(leg) for leg in self._c.current_step_all_leg_value()]
+        for i, (leg, goal) in enumerate(zip(current, target, strict=True)):
+            if abs(leg[0] - goal[0]) < 1.0 and abs(leg[1] - goal[1]) < 1.0:
+                continue
+            current[i] = [goal[0], goal[1], _STEP_LIFT_Z]
+            self._c.do_step([list(c) for c in current], speed)
+            current[i] = list(goal)
+            self._c.do_step([list(c) for c in current], speed)
+
+    def _sdk_move(self, fn: Any, *args: Any, back: bool = True) -> None:
+        """Run an SDK action from the gait's start shape; ``back`` returns to the X stand.
+
+        Held poses (look up, face follow) pass ``back=False``; settle()/stand() end them.
+        """
+        self._place_legs(_STAND_SHAPES[self._c.stand_position & 1])
+        try:
+            fn(*args)
+        finally:
+            if back:
+                self._place_legs(_IDLE_STAND)
+
     def _stepped(self, name: str, steps: int, sdk_speed: Any) -> None:
         """``do_action`` one step at a time so ``stop()`` can end it between steps."""
-        for _ in range(steps):
-            if self._abort.is_set():
-                self._log.info("[picrawler] %s interrupted", name)
-                return
-            self._c.do_action(name, 1, sdk_speed)
+
+        def run() -> None:
+            for _ in range(steps):
+                if self._abort.is_set():
+                    self._log.info("[picrawler] %s interrupted", name)
+                    return
+                self._c.do_action(name, 1, sdk_speed)
+
+        self._sdk_move(run)
 
     async def turn(
         self,
@@ -238,15 +286,22 @@ class PicrawlerMotion(Motion):
     async def sit(self) -> None:
         await self._run("sit", self._c.do_step, "sit", 40)
 
+    def _stand_up(self) -> None:
+        """SDK stand-up when not standing, then the legs into the X."""
+        if not self._standing():
+            self._c.do_step("stand", 40)
+        self._place_legs(_IDLE_STAND)
+
     async def stand(self) -> None:
         if isinstance(self._c, SoftPicrawler):
-            await self._run("stand", self._c.do_step, "stand", 40)
+            await self._run("stand", self._stand_up)
             return
-        target = [list(leg) for leg in _STAND_SHAPES[0]]
+        target = [list(leg) for leg in _IDLE_STAND]
         stand_angles = self._joint_angles(target)
         current = list(self._c.servo_positions)
-        if sum(abs(a - b) for a, b in zip(current, stand_angles, strict=False)) < _STAND_NEAR_DEG:
-            await self._run("stand", self._c.do_step, "stand", 40)
+        near = sum(abs(a - b) for a, b in zip(current, stand_angles, strict=False))
+        if near < _STAND_NEAR_DEG or self._standing():
+            await self._run("stand", self._stand_up)
             return
         crouch = [[x, y, z * _STAND_CROUCH] for x, y, z in target]
         crouch_angles = self._joint_angles(crouch)
@@ -273,14 +328,19 @@ class PicrawlerMotion(Motion):
         await self._run("lie", self._c.do_step, _LIE_STEP, 40)
 
     async def rest(self) -> None:
-        """Every servo slowly to 0°, then limp, so the HAT can be switched off."""
-        if isinstance(self._c, SoftPicrawler):
-            await self.lie()
-            return
+        """The X stand, slowly lowered towards the floor, then limp for power-off."""
         self._follow_side = None
         if self._follow_task is not None:
             self._follow_task.cancel()
-        await self._run("rest (servos to 0°)", self._c.servo_move, [0.0] * 12, 30)
+        lowered = [[x, y, self._rest_z] for x, y, _z in _IDLE_STAND]
+
+        def run() -> None:
+            self._place_legs(_IDLE_STAND)  # feet stay put; only the body goes down
+            self._c.do_step(lowered, _REST_SPEED)
+
+        await self._run("rest pose", run)
+        if isinstance(self._c, SoftPicrawler):
+            return
         self._resting = True
         try:
             from robot_hat.utils import reset_mcu
@@ -299,7 +359,7 @@ class PicrawlerMotion(Motion):
         steps = 1
         if duration_s is not None and duration_s > 0:
             steps = max(1, int(round(duration_s / (frames * keyframe_secs(1.0, 50)))))
-        await self._run("wag/wave", self._c.do_action, "wave", steps, 50)
+        await self._run("wag/wave", self._sdk_move, self._c.do_action, "wave", steps, 50)
 
     async def look_at(self, x: float, y: float) -> None:
         """Point the eyes at (x, y). Never blocks: called from the reflex loop."""
@@ -329,7 +389,13 @@ class PicrawlerMotion(Motion):
     async def _follow(self, side: str) -> None:
         try:
             await self._run(
-                f"look {side} (face)", self._c.do_action, f"look {side}", 1, _GESTURE_SPEED
+                f"look {side} (face)",
+                self._sdk_move,
+                self._c.do_action,
+                f"look {side}",
+                1,
+                _GESTURE_SPEED,
+                back=False,
             )
             self._follow_side = side
             while self._follow_side == side:
@@ -345,7 +411,7 @@ class PicrawlerMotion(Motion):
                 self._follow_side = None
 
     async def settle(self) -> None:
-        """One keyframe back to the nearest standing shape (``stand`` crouches first)."""
+        """Back to the nearest standing shape, then into the X (``stand`` crouches first)."""
         current = self._c.current_step_all_leg_value()
 
         def gap(shape: list[list[float]]) -> float:
@@ -355,19 +421,26 @@ class PicrawlerMotion(Motion):
                 for a, b in zip(leg, target, strict=False)
             )
 
-        shape = min(_STAND_SHAPES, key=gap)
-        await self._run("settle", self._c.do_step, [list(leg) for leg in shape], _GESTURE_SPEED)
+        shape = min((*_STAND_SHAPES, _IDLE_STAND), key=gap)
+
+        def run() -> None:
+            self._c.do_step([list(leg) for leg in shape], _GESTURE_SPEED)
+            self._place_legs(_IDLE_STAND)
+
+        await self._run("settle", run)
 
     async def stop(self) -> None:
         self._abort.set()  # a running walk/turn ends after its current step
-        await self._run("stop", self._c.do_step, "stand", 40)
+        await self._run("stop", self._stand_up)
 
     async def play_action(self, name: str) -> None:
         motion = name.replace("_", " ").strip()
         speed = _ACTION_SPEED.get(motion, _GESTURE_SPEED)
         cap = _ACTION_MAX_DPS.get(motion)
         if cap is None:
-            await self._run(f"action: {motion}", self._c.do_action, motion, 1, speed)
+            await self._run(
+                f"action: {motion}", self._sdk_move, self._c.do_action, motion, 1, speed, back=False
+            )
             return
         crawler = self._c
 
@@ -379,4 +452,4 @@ class PicrawlerMotion(Motion):
             finally:
                 crawler.max_dps = previous
 
-        await self._run(f"action: {motion} (max {cap:.0f} °/s)", capped)
+        await self._run(f"action: {motion} (max {cap:.0f} °/s)", self._sdk_move, capped, back=False)

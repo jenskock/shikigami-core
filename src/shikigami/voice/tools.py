@@ -18,9 +18,11 @@ from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.frames.frames import FunctionCallResultProperties, TTSSpeakFrame
 from pipecat.services.llm_service import FunctionCallParams
 
-from ..brain.actions import TOOL_SCHEMAS, Action, parse_tool_call
+from ..brain.actions import TOOL_SCHEMAS, Action, ActionType, parse_tool_call
 
 STOP_TOOL_NAME = "stop_running_tools"
+# Body actions that can take many seconds: their result goes back as soon as they start.
+LONG_ACTIONS = frozenset({ActionType.MOVE, ActionType.IDLE})
 
 # Vision tools return data: on failure the LLM runs again to say what went wrong.
 VisionTool = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -93,11 +95,22 @@ def build_tool_schemas(hooks: ToolHooks) -> list[FunctionSchema]:
         async def handler(params: FunctionCallParams) -> None:
             turn = hooks.tool_enter()
             call_id = params.tool_call_id
+            answered = False
             try:
                 action = parse_tool_call(params.function_name, dict(params.arguments))
                 hooks.note_tool(action)
                 task = asyncio.create_task(hooks.execute(action))
                 running[call_id] = (name, task)
+                if action.type in LONG_ACTIONS:
+                    # Answer now: a words follow-up must not wait for a 30 s walk.
+                    # The turn stays open until the body is done (tool_exit below).
+                    answered = True
+                    await params.result_callback(
+                        {"ok": True, "status": "started, still running"},
+                        properties=FunctionCallResultProperties(
+                            run_llm=_needs_words(hooks, params)
+                        ),
+                    )
                 try:
                     await task
                 except asyncio.CancelledError:
@@ -106,16 +119,20 @@ def build_tool_schemas(hooks: ToolHooks) -> list[FunctionSchema]:
                 finally:
                     running.pop(call_id, None)
                     stopped.discard(call_id)
-                await params.result_callback(
-                    {"ok": True},
-                    properties=FunctionCallResultProperties(run_llm=_needs_words(hooks, params)),
-                )
+                if not answered:
+                    await params.result_callback(
+                        {"ok": True},
+                        properties=FunctionCallResultProperties(
+                            run_llm=_needs_words(hooks, params)
+                        ),
+                    )
             except Exception as exc:
                 _log.warning("tool %s failed: %s", name, type(exc).__name__)
-                await params.result_callback(
-                    {"ok": False, "error": str(exc)},
-                    properties=FunctionCallResultProperties(run_llm=False),
-                )
+                if not answered:
+                    await params.result_callback(
+                        {"ok": False, "error": str(exc)},
+                        properties=FunctionCallResultProperties(run_llm=False),
+                    )
             finally:
                 hooks.tool_exit(turn)
 

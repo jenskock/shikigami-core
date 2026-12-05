@@ -1,7 +1,8 @@
 """Attention: when Kogane speaks up on its own because of what the camera saw.
 
-Listens to ``person_arrived`` / ``person_left`` and decides between a spoken line
-(the LLM writes it, so it stays in character) and a silent reaction (eyes/body).
+Listens to ``person_arrived`` / ``person_left`` (and ``object_appeared`` for pets) and
+decides between a spoken line (the LLM writes it, so it stays in character) and a
+silent reaction (eyes/body).
 Speaking needs every gate to pass:
 
 - proactive talk is on and Kogane is not told to be quiet;
@@ -10,7 +11,8 @@ Speaking needs every gate to pass:
   talking, and a greeting would butt in;
 - at least ``min_gap_s`` since the last proactive line;
 - per person: no greeting within ``greet_cooldown_h`` (stored, survives restarts);
-  unknown faces are asked who they are at most every ``unknown_ask_cooldown_min``.
+  unknown faces are asked who they are at most every ``unknown_ask_cooldown_min``;
+  a cat or dog gets a line at most every ``pet_cooldown_min`` per kind.
 
 A greeting skipped because we are already talking counts as done: they are here
 and interacting, so there is nothing to make up for later.
@@ -113,6 +115,27 @@ class AttentionPolicy:
         ):
             self._kv.set_value("asked:unknown", str(now))
             self._log.info("asking an unknown face who they are")
+
+    async def on_object(self, event: Any) -> None:
+        """Bus handler for object_appeared: a pet shows up -> happy eyes, maybe a line."""
+        label = str((event.payload or {}).get("label") or "")
+        if not label:
+            return
+        await self._emote("happy")
+        if not self._cfg.notice_pets:
+            return
+        key = f"noticed:{label}"
+        now = self._clock()
+        if now - float(self._kv.get_value(key) or 0) < self._cfg.pet_cooldown_min * 60:
+            return
+        n = int((event.payload or {}).get("count") or 1)
+        what = f"A {label}" if n == 1 else f"{n} {label}s"
+        if self._why_not_speak() is None and await self._say(
+            f"{what} just came into view (your camera's object detector). "
+            "React in one short, playful sentence."
+        ):
+            self._kv.set_value(key, str(now))
+            self._log.info("noticed a %s", label)
 
     def _why_not_speak(self) -> str | None:
         """None = may speak now; else the reason (for logs and the 'talking' case)."""

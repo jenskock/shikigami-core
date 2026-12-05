@@ -11,6 +11,7 @@ import time
 from typing import Any, assert_never
 
 from ..brain.actions import (
+    HOUSEHOLD,
     Action,
     EmoteAction,
     IdleAction,
@@ -28,9 +29,11 @@ from ..hal.interfaces import HAL
 from ..hal.sim.state import SimState
 from ..memory.store import MemoryStore
 from ..perception import Detection, FaceTracker, Perception, build_detector
+from ..perception.detectors import build_object_detector
 from ..perception.look import Looker, persona_from
+from ..perception.objects import ObjectWatcher
 from ..perception.people import PeopleSettings, PeopleTracker
-from ..perception.pipeline import describe_view
+from ..perception.pipeline import describe_view, known_in_view
 from ..perception.recognition import MAX_PER_NAME, FaceGallery, build_recognizer
 from ..reflexes.loop import ReflexLoop
 from ..voice.pipeline import VoiceSession
@@ -199,6 +202,7 @@ class App:
         )
         self.bus.subscribe("person_arrived", self.attention.on_event)
         self.bus.subscribe("person_left", self.attention.on_event)
+        self.bus.subscribe("object_appeared", self.attention.on_object)
 
     async def _start_webcam(self) -> None:
         wcfg = self.cfg.webcam
@@ -232,16 +236,36 @@ class App:
     def _start_perception(self) -> None:
         pcfg = self.cfg.perception
         plog = logging.getLogger("shikigami.perception")
+        if pcfg.cv_threads > 0:
+            import cv2
+
+            # On the Pi, OpenCV's pool spun all 4 cores for ~25 % faster NanoDet and
+            # starved the servo timing: walking went slow-motion.
+            cv2.setNumThreads(pcfg.cv_threads)
         self.faces = FaceGallery.from_rows(self.memory.faces())
         recognizer = build_recognizer(pcfg, REPO_ROOT, plog)
         if recognizer is not None:
             plog.info("face recognition: sface, known: %s", ", ".join(self.faces.names()) or "-")
+        object_detector = build_object_detector(pcfg, REPO_ROOT, plog)
+        objects = None
+        if object_detector is not None:
+            objects = ObjectWatcher(
+                self.hal.camera,
+                object_detector,
+                hz=pcfg.objects_hz,
+                appear_frames=pcfg.objects_appear_frames,
+                gone_after_s=pcfg.objects_gone_after_s,
+                events=pcfg.objects_events,
+                log=logging.getLogger("shikigami.objects"),
+            )
         self.perception = Perception(
             self.hal.camera,
-            build_detector(pcfg, REPO_ROOT, plog),
+            # Whole-body cats from NanoDet beat Haar cat faces; Haar only as fallback.
+            build_detector(pcfg, REPO_ROOT, plog, haar_cats=pcfg.cats and objects is None),
             detect_hz=pcfg.detect_hz,
             log=plog,
             people=PeopleTracker(recognizer, self.faces, PeopleSettings.from_config(pcfg)),
+            objects=objects,
         )
         self.perception.start()
         tools: list[str] = []
@@ -361,12 +385,25 @@ class App:
             state["last_motion"] = self._ui_state.last_motion
         # The only vision fact the LLM gets; the prompt forbids claiming more.
         perception = self.perception
-        state["in_view"] = describe_view(
-            perception.latest() if perception is not None else None,
-            time.monotonic(),
-            camera_on=perception is not None,
-        )
+        latest = perception.latest() if perception is not None else None
+        now = time.monotonic()
+        state["in_view"] = describe_view(latest, now, camera_on=perception is not None)
+        if names := known_in_view(latest, now):
+            state["people_in_view"] = names
         return state
+
+    def _memory_person(self, person: str | None) -> str | None:
+        """Who a remembered fact belongs to: the named person, else the one known face in view."""
+        person = (person or "").strip()
+        if person.lower() in {HOUSEHOLD, "alle", "everyone", "general"}:
+            return None
+        if person:
+            return person
+        perception = self.perception
+        names = known_in_view(
+            perception.latest() if perception is not None else None, time.monotonic()
+        )
+        return names[0] if len(names) == 1 else None
 
     def _set_sim_state(self, **kw: Any) -> None:
         if self._ui_state is not None:
@@ -424,8 +461,11 @@ class App:
             self._start_gesture(action.name)
         elif isinstance(action, RememberAction):
             with tracker.stage("exec:remember"):
-                self.memory.remember(action.key, action.value)
-                self.log.info("remembered %s=%s", action.key, action.value)
+                person = self._memory_person(action.person)
+                self.memory.remember(action.key, action.value, person=person)
+                self.log.info(
+                    "remembered %s=%s (%s)", action.key, action.value, person or HOUSEHOLD
+                )
         elif isinstance(action, IdleAction):
             with tracker.stage("exec:idle"):
                 await asyncio.sleep(min(action.seconds, 30.0))

@@ -100,6 +100,19 @@ def context_has_dialogue(messages: list) -> bool:
     return False
 
 
+def context_already_answered(messages: list) -> bool:
+    """True when the last message is a finished assistant reply: nothing new to answer.
+
+    A run on such a context is stale (a queued turn that an earlier run already
+    answered). Claude rejects it as assistant prefill with a 400.
+    """
+    for message in reversed(messages):
+        if not isinstance(message, dict):
+            continue
+        return message.get("role") == "assistant" and not message.get("tool_calls")
+    return False
+
+
 def empty_dialogue_rejection(exception: BaseException) -> bool:
     """The 400 from a completion that had no user, assistant, or tool content."""
     text = str(exception)
@@ -144,6 +157,9 @@ class SituationProcessor(FrameProcessor):
                 ]
                 self._session.drop_undialogued_turn(roles)
                 return
+            if context_already_answered(frame.context.messages):
+                self._session.drop_answered_turn()
+                return
         await self.push_frame(frame, direction)
 
 
@@ -173,6 +189,10 @@ class TurnGate(FrameProcessor):
     async def pump(self) -> None:
         while True:
             frame = await self._queue.get()
+            # Turns that queued up while busy share one context: a single run answers them all.
+            while not self._queue.empty():
+                frame = self._queue.get_nowait()
+                self._queue.task_done()
             try:
                 self._session.mark_busy()
                 await self.push_frame(frame)
@@ -595,6 +615,10 @@ class VoiceSession(ToolHooks):
             "not sending this turn to the model (no user text; roles=%s)",
             ",".join(roles) or "none",
         )
+        self.finish_turn()
+
+    def drop_answered_turn(self) -> None:
+        self._log.info("not sending this turn to the model (already answered)")
         self.finish_turn()
 
     def mark_busy(self) -> None:

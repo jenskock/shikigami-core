@@ -76,6 +76,10 @@ class FakeCrawler:
     def __init__(self) -> None:
         self.actions: list[str] = []
         self.steps: list[str] = []
+        self.stand_position = 0
+
+    def current_step_all_leg_value(self):
+        return [[60.0, 0.0, -30.0]] * 4  # crouched: no leg placing around the gaits
 
     def do_action(self, name, step=1, speed=50):
         for _ in range(step):

@@ -129,6 +129,16 @@ class PerceptionConfig(BaseModel):
     vision_model: str = ""  # empty = llm.model
     look_timeout_s: float = 12.0
     look_max_tokens: int = 1536  # hidden reasoning tokens count against this too
+    objects: bool = False  # NanoDet-Plus COCO objects; halves walking speed on a Pi 4
+    objects_hz: float = 2.0
+    objects_score: float = 0.5
+    objects_labels: list[str] = Field(default_factory=list)  # COCO names; empty = all 80
+    objects_appear_frames: int = 2
+    objects_gone_after_s: float = 5.0
+    objects_events: list[str] = Field(default_factory=lambda: ["cat", "dog"])
+    follow: list[str] = Field(default_factory=lambda: ["person", "cat", "dog"])
+    follow_after_s: float = 3.0  # no face this long before following a body
+    cv_threads: int = 0  # OpenCV worker threads; 0 = OpenCV default (all cores)
 
 
 class AttentionConfig(BaseModel):
@@ -139,6 +149,8 @@ class AttentionConfig(BaseModel):
     min_gap_s: float = 60.0
     busy_window_s: float = 20.0
     quiet_default_min: float = 30.0
+    notice_pets: bool = True  # say something when a cat/dog shows up
+    pet_cooldown_min: float = 60.0
 
 
 class UltrasonicConfig(BaseModel):
@@ -161,6 +173,9 @@ class ReflexConfig(BaseModel):
 
 class PowerConfig(BaseModel):
     allow_shutdown: bool = False  # sleep runs `shutdown -h now`; only config/pi.yaml enables it
+    # Sleep / power-off pose: the normal X stand, body lowered so the feet sit this many
+    # mm below the hips (standing = 50). Below 25 the femur servos hit their limit.
+    rest_height_mm: float = Field(default=30.0, ge=25.0, le=50.0)
 
 
 class MemoryConfig(BaseModel):

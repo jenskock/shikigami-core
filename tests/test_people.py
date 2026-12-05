@@ -14,6 +14,7 @@ from shikigami.perception.pipeline import (
     Perception,
     PerceptionResult,
     describe_view,
+    known_in_view,
     suppress_cats_on_faces,
 )
 from shikigami.perception.recognition import FaceGallery, normalize
@@ -248,3 +249,56 @@ def test_vision_tools_offered_and_failure_reruns_llm():
     assert calls == [("remember_face", {"name": "Anna"})]
     result, props = results[0]
     assert result["ok"] is False and props.run_llm is True
+
+
+def test_unknown_face_box_shows_closest_known_person():
+    near = normalize(JENS + 0.9 * STRANGER)  # cosine to Jens ~0.74
+    weak = normalize(JENS + 2.0 * STRANGER)  # cosine to Jens ~0.45
+    pt = tracker(FakeEmbedder(), match_threshold=0.5)
+    pt.embedder.embed = lambda _img, _f: weak
+    views, _ = run(pt, [(0.0, [face(0.1)])])
+    v = views[0][0]
+    assert v.name is None
+    assert v.as_detection().label == "face (Jens? 0.45)"
+    pt.embedder.embed = lambda _img, _f: near
+    views, _ = run(pt, [(2.0, [face(0.1)])])
+    assert views[0][0].as_detection().label == "Jens"
+    assert views[0][0].guess is None
+
+
+def test_known_in_view_lists_recognized_names_only_when_fresh():
+    from shikigami.perception.people import PersonView
+
+    people = (
+        PersonView(1, "Ella", face(0.1)),
+        PersonView(2, None, face(0.4)),
+        PersonView(3, "Ella", face(0.7)),
+    )
+    res = PerceptionResult(seq=1, t=10.0, people=people)
+    assert known_in_view(res, 10.2) == ["Ella"]
+    assert known_in_view(res, 20.0) == []
+    assert known_in_view(None, 10.0) == []
+
+
+def test_remembered_fact_goes_to_the_one_person_in_view():
+    import time
+    from types import SimpleNamespace
+
+    from shikigami.app.loop import App
+    from shikigami.perception.people import PersonView
+
+    app = App.__new__(App)
+
+    def seen(*names):
+        people = tuple(PersonView(i, n, face(0.2 * i)) for i, n in enumerate(names))
+        res = PerceptionResult(seq=1, t=time.monotonic(), people=people)
+        app.perception = SimpleNamespace(latest=lambda: res)
+
+    seen("Ella")
+    assert app._memory_person(None) == "Ella"
+    assert app._memory_person("Jens") == "Jens"  # a named person wins
+    assert app._memory_person("household") is None
+    seen("Ella", "Jens")
+    assert app._memory_person(None) is None  # two people: not guessed
+    seen(None)
+    assert app._memory_person("") is None  # unknown face: general

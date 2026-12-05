@@ -15,6 +15,7 @@ class Fact:
     value: str
     category: str
     created_at: float
+    person: str | None = None  # who the fact is about; None = general / household
 
 
 @dataclass
@@ -33,10 +34,12 @@ class MemoryStore:
         self._db.executescript(
             """
             CREATE TABLE IF NOT EXISTS facts (
-                key TEXT PRIMARY KEY,
+                person TEXT NOT NULL DEFAULT '',
+                key TEXT NOT NULL,
                 value TEXT NOT NULL,
                 category TEXT NOT NULL DEFAULT 'fact',
-                created_at REAL NOT NULL
+                created_at REAL NOT NULL,
+                PRIMARY KEY (person, key)
             );
             CREATE TABLE IF NOT EXISTS events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -58,27 +61,69 @@ class MemoryStore:
             );
             """
         )
+        self._migrate_facts()
         self._db.commit()
+
+    def _migrate_facts(self) -> None:
+        """Older stores keyed facts by key alone: rebuild with a person column (kept general)."""
+        cols = {r["name"] for r in self._db.execute("PRAGMA table_info(facts)")}
+        if "person" in cols:
+            return
+        self._db.executescript(
+            """
+            ALTER TABLE facts RENAME TO facts_old;
+            CREATE TABLE facts (
+                person TEXT NOT NULL DEFAULT '',
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'fact',
+                created_at REAL NOT NULL,
+                PRIMARY KEY (person, key)
+            );
+            INSERT INTO facts(person, key, value, category, created_at)
+                SELECT '', key, value, category, created_at FROM facts_old;
+            DROP TABLE facts_old;
+            """
+        )
 
     def close(self) -> None:
         self._db.close()
 
-    def remember(self, key: str, value: str, category: str = "fact") -> None:
+    def remember(
+        self, key: str, value: str, category: str = "fact", person: str | None = None
+    ) -> None:
+        """Store or update a fact; ``person`` attaches it to someone (None = general)."""
         self._db.execute(
-            "INSERT INTO facts(key, value, category, created_at) VALUES(?,?,?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, category=excluded.category, "
-            "created_at=excluded.created_at",
-            (key, value, category, time.time()),
+            "INSERT INTO facts(person, key, value, category, created_at) VALUES(?,?,?,?,?) "
+            "ON CONFLICT(person, key) DO UPDATE SET value=excluded.value, "
+            "category=excluded.category, created_at=excluded.created_at",
+            (self._person_name(person), key.strip(), value, category, time.time()),
         )
         self._db.commit()
 
-    def forget(self, key: str) -> None:
-        self._db.execute("DELETE FROM facts WHERE key=?", (key,))
+    def forget(self, key: str, person: str | None = None) -> None:
+        self._db.execute(
+            "DELETE FROM facts WHERE key=? AND lower(person)=lower(?)",
+            (key, person or ""),
+        )
         self._db.commit()
 
     def facts(self) -> list[Fact]:
         rows = self._db.execute("SELECT * FROM facts ORDER BY created_at").fetchall()
-        return [Fact(r["key"], r["value"], r["category"], r["created_at"]) for r in rows]
+        return [
+            Fact(r["key"], r["value"], r["category"], r["created_at"], r["person"] or None)
+            for r in rows
+        ]
+
+    def _person_name(self, person: str | None) -> str:
+        """The stored spelling of a person already known under any case, else as given."""
+        person = (person or "").strip()
+        if not person:
+            return ""
+        row = self._db.execute(
+            "SELECT person FROM facts WHERE lower(person)=lower(?) LIMIT 1", (person,)
+        ).fetchone()
+        return row["person"] if row else person
 
     def log_event(self, kind: str, payload: dict | None = None) -> None:
         self._db.execute(

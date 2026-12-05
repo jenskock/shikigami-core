@@ -19,7 +19,7 @@ from ..config import LLMConfig
 from ..memory.store import MemoryStore
 from ..personality.loader import Personality
 from .actions import Action, fake_message, parse_message
-from .prompts import build_situation, build_system_prompt, build_user_message
+from .prompts import build_situation, build_system_prompt, build_user_message, format_memory
 
 OnAction = Callable[[Action], Awaitable[None]]
 
@@ -81,19 +81,19 @@ class Brain:
 
     def system_content(self, state: dict, events: list) -> str:
         """System message for a live turn: personality, mood, facts, and the situation."""
-        facts = [f"{f.key}: {f.value}" for f in self._memory.facts()]
+        memory = format_memory(self._memory.facts(), state.get("people_in_view"))
         mood = str(state.get("mood", "neutral"))
         return (
-            build_system_prompt(self._personality, mood, facts)
+            build_system_prompt(self._personality, mood, memory)
             + "\n\n"
             + build_situation(events, state)
         )
 
     def build_messages(self, user_text: str, events: list, state: dict) -> list[dict[str, str]]:
-        facts = [f"{f.key}: {f.value}" for f in self._memory.facts()]
+        memory = format_memory(self._memory.facts(), state.get("people_in_view"))
         mood = state["mood"]
         return [
-            {"role": "system", "content": build_system_prompt(self._personality, mood, facts)},
+            {"role": "system", "content": build_system_prompt(self._personality, mood, memory)},
             {"role": "user", "content": build_user_message(user_text, events, state)},
         ]
 

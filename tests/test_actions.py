@@ -67,7 +67,9 @@ def test_parse_say_emote_remember_idle():
     assert isinstance(parse_tool_call("say", {"text": "hi"}), SayAction)
     assert isinstance(parse_tool_call("emote", {"name": "happy"}), EmoteAction)
     r = parse_tool_call("remember", {"key": "favorite_color", "value": "blue"})
-    assert isinstance(r, RememberAction) and r.value == "blue"
+    assert isinstance(r, RememberAction) and r.value == "blue" and r.person is None
+    r = parse_tool_call("remember", {"key": "hund", "value": "Milo", "person": "Ella"})
+    assert isinstance(r, RememberAction) and r.person == "Ella"
     i = parse_tool_call("idle", {})
     assert isinstance(i, IdleAction) and i.seconds == 5.0
 

@@ -22,7 +22,7 @@ from ..sim.expression import SimExpression
 from ..sim.sensors import SimSensors
 from ..sim.state import SimState
 from .battery import BatteryMonitor, robot_hat_volts
-from .motion import PicrawlerMotion
+from .motion import _IDLE_STAND, PicrawlerMotion
 from .soft import SoftPicrawler
 from .ultrasonic import UltrasonicReader, robot_hat_reader
 
@@ -155,10 +155,13 @@ class PicrawlerHAL(HAL):
             expression: Expression = SimExpression(
                 cfg.sim.window, self.state, dashboard, log, eyes_cfg=eyes_cfg
             )
-            motion: Motion = PicrawlerMotion(crawler, log, state=self.state)
+            motion: Motion = PicrawlerMotion(
+                crawler, log, state=self.state, rest_height_mm=cfg.power.rest_height_mm
+            )
             crawler.get_playback_speed = lambda: float(self.state.playback_speed)
             crawler.realtime = False
             crawler.do_step("stand", 80)
+            motion._place_legs(_IDLE_STAND, 80)
             motion._publish("stand")
             crawler.realtime = True
             super().__init__(
@@ -179,7 +182,7 @@ class PicrawlerHAL(HAL):
 
         self.state = None
         self.dashboard = None
-        motion = PicrawlerMotion(crawler, log, state=None)
+        motion = PicrawlerMotion(crawler, log, state=None, rest_height_mm=cfg.power.rest_height_mm)
         sensors = PicrawlerSensors(
             ultrasonic=_make_ultrasonic(cfg, log), battery=_make_battery(log)
         )

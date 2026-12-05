@@ -61,7 +61,7 @@ class Motion(abc.ABC):
     async def lie(self) -> None: ...
 
     async def rest(self) -> None:
-        """Power-off pose: servos to 0° and limp where the hardware allows. Default: lie."""
+        """Power-off pose: servos to the rest pose, limp where the hardware allows. Default: lie."""
         await self.lie()
 
     def wake(self) -> None:

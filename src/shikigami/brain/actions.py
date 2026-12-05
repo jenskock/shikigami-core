@@ -58,6 +58,7 @@ class RememberAction(BaseModel):
     type: Literal[ActionType.REMEMBER] = ActionType.REMEMBER
     key: str
     value: str
+    person: str | None = None  # None = the one known person in view, else general
 
 
 class IdleAction(BaseModel):
@@ -83,6 +84,7 @@ Action = Annotated[
 ACTION_ADAPTER: TypeAdapter[Action] = TypeAdapter(Action)
 
 TOOL_NAMES = {a.value for a in ActionType}
+HOUSEHOLD = "household"  # remember(person=...) for facts that belong to no one person
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -186,10 +188,31 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "remember",
-            "description": "Store a fact about the human in long-term memory.",
+            "description": (
+                "Store something worth knowing later in long-term memory: likes, family, "
+                "friends, pets, hobbies, school, plans, what happened. Same key again "
+                "updates the fact."
+            ),
             "parameters": {
                 "type": "object",
-                "properties": {"key": {"type": "string"}, "value": {"type": "string"}},
+                "properties": {
+                    "key": {
+                        "type": "string",
+                        "description": "Short topic, e.g. lieblingsfarbe, haustier, geburtstag.",
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "The fact in a few words, e.g. 'Türkis und Blau'.",
+                    },
+                    "person": {
+                        "type": "string",
+                        "description": (
+                            "Name of the person it is about. Leave it out to attach it to "
+                            "the one person you recognize in view right now. "
+                            f"'{HOUSEHOLD}' for things about the home, pets or everyone."
+                        ),
+                    },
+                },
                 "required": ["key", "value"],
             },
         },

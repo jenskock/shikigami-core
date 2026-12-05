@@ -22,6 +22,18 @@ expressive behavior, and LLM-driven reactions at low latency.
 Backend is chosen via `SHIKIGAMI_BACKEND=sim|pidog|picrawler` (or `backend:` in
 `config/default.yaml`).
 
+## Screenshots
+
+The sim dashboard with the soft PiCrawler: face buffer, stats and tool log, live 3D
+body, camera with detections.
+
+![Sim dashboard: greeting a known face](docs/sim_dashboard.png)
+
+![Sim dashboard: curious about the cat](docs/sim_curious.png)
+
+Regenerate with `uv run python scripts/capture_sim_screenshots.py`. The script renders
+the real dashboard offscreen with staged state; the camera frame is synthetic.
+
 ## Architecture
 
 ```

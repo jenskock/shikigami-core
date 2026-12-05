@@ -258,3 +258,26 @@ def test_voice_session_nudges_once_per_user_message(tmp_path):
     assert s.nudge_for_words() is False  # same message: the follow-up stayed silent too
     s._user_msgs = 4  # the human said something new
     assert s.nudge_for_words() is True
+
+
+def _pet(w, label="cat", advance_s=0.0, count=1):
+    w.wall += advance_s
+    w.mono += advance_s
+    ev = SimpleNamespace(kind="object_appeared", payload={"label": label, "count": count})
+    asyncio.run(w.policy.on_object(ev))
+
+
+def test_pet_gets_eyes_always_and_a_line_once_per_cooldown():
+    w = World()
+    _pet(w, "cat")
+    assert w.emotes == ["happy"] and len(w.notices) == 1 and "A cat" in w.notices[0]
+    _pet(w, "cat", advance_s=120)  # within pet_cooldown_min
+    assert len(w.notices) == 1 and w.emotes == ["happy", "happy"]
+    _pet(w, "dog", advance_s=120, count=2)  # other kind, past min_gap_s
+    assert len(w.notices) == 2 and "2 dogs" in w.notices[1]
+
+
+def test_notice_pets_off_only_reacts_with_eyes():
+    w = World(notice_pets=False)
+    _pet(w, "dog")
+    assert w.notices == [] and w.emotes == ["happy"]

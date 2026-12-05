@@ -49,6 +49,7 @@ from shikigami.voice.pipeline import (
     VoiceSession,
     _http_client,
     _user_params,
+    context_already_answered,
     context_has_dialogue,
     empty_dialogue_rejection,
     portable_messages,
@@ -696,3 +697,86 @@ def test_build_stt_elevenlabs_needs_key():
     cfg.stt.provider = "elevenlabs"
     with pytest.raises(ValueError):
         build_stt(cfg)
+
+
+def test_long_move_answers_at_start_so_words_do_not_wait():
+    """A tool-only response gets its words follow-up while the robot still walks."""
+    walking = asyncio.Event()
+    nudges: list[bool] = []
+
+    class Hooks(_Hooks):
+        async def execute(self, action) -> None:
+            await walking.wait()
+
+        def nudge_for_words(self) -> bool:
+            nudges.append(True)
+            return True
+
+    hooks = Hooks()
+    move = next(s for s in build_tool_schemas(hooks) if s.name == "move")
+    llm = _LLM()  # no response_text: the response had no words
+    results: list = []
+
+    async def result_callback(result, *, properties=None):
+        results.append((result, properties))
+
+    async def run() -> None:
+        task = asyncio.create_task(
+            move.handler(
+                FunctionCallParams(
+                    function_name="move",
+                    tool_call_id="m",
+                    arguments={"motion": "walk", "steps": 4},
+                    llm=llm,  # type: ignore[arg-type]
+                    pipeline_worker=None,  # type: ignore[arg-type]
+                    context=None,  # type: ignore[arg-type]
+                    result_callback=result_callback,
+                )
+            )
+        )
+        await asyncio.sleep(0.01)
+        assert len(results) == 1  # answered while the body is still moving
+        assert results[0][1].run_llm is True
+        assert hooks.depth == 1  # the turn stays open until the walk ends
+        walking.set()
+        await task
+
+    asyncio.run(run())
+    assert len(results) == 1 and nudges == [True]
+    assert hooks.depth == 0
+
+
+def test_answered_context_is_not_sent_again():
+    system = {"role": "system", "content": "You are Kogane"}
+    user = {"role": "user", "content": "Da, siehst du ihn?"}
+    reply = {"role": "assistant", "content": "Ich schau mal!"}
+    call = {"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]}
+    tool = {"role": "tool", "tool_call_id": "1", "content": "{}"}
+    assert context_already_answered([system, user, call, tool, reply])
+    assert not context_already_answered([system, user])
+    assert not context_already_answered([system, user, call, tool])
+    assert not context_already_answered([system, user, reply, user])
+    assert not context_already_answered([system])
+
+
+def test_turn_gate_runs_queued_contexts_once():
+    session = _bare_session()
+    gate = TurnGate(session)
+    pushed: list = []
+
+    async def push(frame, direction=None) -> None:
+        pushed.append(frame)
+        session.finish_turn()
+
+    gate.push_frame = push  # type: ignore[method-assign]
+
+    async def run() -> None:
+        frames = [LLMContextFrame(LLMContext()) for _ in range(3)]
+        for frame in frames:
+            gate._queue.put_nowait(frame)
+        pump = asyncio.create_task(gate.pump())
+        await asyncio.wait_for(gate._queue.join(), 1)
+        pump.cancel()
+        assert pushed == [frames[-1]]
+
+    asyncio.run(run())

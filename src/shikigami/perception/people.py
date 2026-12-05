@@ -46,6 +46,7 @@ class Track:
     next_check_t: float = 0.0
     doubt: str | None = None  # a different name seen once; confirmed by a second check
     announced: bool = False
+    guess: tuple[str, float] | None = None  # last best match, even below the threshold
 
 
 @dataclass(frozen=True)
@@ -54,11 +55,21 @@ class PersonView:
     name: str | None  # None = not recognized (yet)
     box: Detection
     score: float = 0.0
+    guess: tuple[str, float] | None = None  # best match below the threshold, for the preview
+
+    @property
+    def label(self) -> str:
+        """The name, or for an unknown face its closest known person and score."""
+        if self.name:
+            return self.name
+        if self.guess is not None:
+            return f"face ({self.guess[0]}? {self.guess[1]:.2f})"
+        return "face"
 
     def as_detection(self) -> Detection:
         """Box labeled with the name, for the preview."""
         b = self.box
-        return Detection(self.name or "face", b.x, b.y, b.w, b.h, b.score, b.landmarks)
+        return Detection(self.label, b.x, b.y, b.w, b.h, b.score, b.landmarks)
 
 
 @dataclass
@@ -104,7 +115,7 @@ class PeopleTracker:
         self._recognize_one(seen, image, now)
         self._presence(seen, now, events)
         views = [
-            PersonView(t.id, t.name, t.box, t.score)
+            PersonView(t.id, t.name, t.box, t.score, None if t.name else t.guess)
             for t in sorted(seen, key=lambda t: -t.box.area)
         ]
         return views, events
@@ -169,6 +180,7 @@ class PeopleTracker:
             emb = self.embedder.embed(image, tr.box)
             if emb is not None:
                 name, score = self.gallery.match(emb)
+        tr.guess = (name, score) if name is not None else None
         if score < s.match_threshold:
             name = None
         if name is None:

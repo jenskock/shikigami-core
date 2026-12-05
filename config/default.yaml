@@ -106,7 +106,7 @@ perception:
   detect_hz: 10 # detector rate, same on Mac and Pi
   face_detector: yunet # yunet | haar — yunet needs `make setup-vision`, else falls back to haar
   face_score: 0.7
-  cats: true # Haar cat faces for now
+  cats: true # Haar cat faces — only used when the object detector is off/missing
   models_dir: "data/models"
   recognize: true # SFace face recognition — needs yunet + `make setup-vision`
   match_threshold: 0.40 # SFace cosine similarity; raise if strangers get named
@@ -119,6 +119,18 @@ perception:
   vision_model: "" # empty = llm.model (Claude via Requesty takes images)
   look_timeout_s: 12
   look_max_tokens: 1536 # hidden reasoning counts too; 400 cut answers off
+  # NanoDet-Plus, 80 COCO classes (people, pets, cups…) — needs `make setup-vision`. Off: on the
+  # Pi 4 even at 2 Hz it halved walking speed (walk x3: 19.7 s -> 40.2 s). Haar cats stay on.
+  objects: false
+  objects_hz: 2 # own thread, slower than faces; ~20 ms/frame on a Mac, more on the Pi
+  objects_score: 0.5
+  objects_labels: [] # restrict to these COCO names; empty = all 80
+  objects_appear_frames: 2 # seen this many cycles in a row -> present
+  objects_gone_after_s: 5 # unseen this long -> gone
+  objects_events: [cat, dog] # these publish object_appeared / object_gone
+  follow: [person, cat, dog] # no face in view -> head follows these bodies, in this order ([] = off)
+  follow_after_s: 3 # ...but only after no face for this long (faces flicker; don't twitch)
+  cv_threads: 0 # OpenCV worker threads; 0 = all cores (the Pi sets 1)
 
 # Speaking up on its own (phase 4). Eyes/body always react; speech is rate-limited.
 attention:
@@ -129,6 +141,8 @@ attention:
   min_gap_s: 60 # between two proactive lines
   busy_window_s: 20 # don't butt in right after a conversation turn
   quiet_default_min: 30 # "sei mal still" without a duration
+  notice_pets: true # say a line when a cat/dog shows up (eyes react anyway)
+  pet_cooldown_min: 60 # per kind, remembered across restarts
 
 reflexes:
   hz: 20 # fast local loop, no network
@@ -147,9 +161,12 @@ ultrasonic:
   max_cm: 300 # farther readings are dropped as unreliable
 
 power:
-  # Sleep intent ("Zeit zu schlafen", "schalt dich aus", ...): servos to 0°, limp, then `sudo -n shutdown -h now`.
+  # Sleep intent ("Zeit zu schlafen", "schalt dich aus", ...): body lowers into the rest pose, limp, then `sudo -n shutdown -h now`.
   # false = rest the body and only log the shutdown (never power off a dev Mac).
   allow_shutdown: false
+  # Rest pose = normal X stand, lowered: feet this many mm below the hips
+  # (standing = 50, lowest = 25 before the femur servos hit their limit).
+  rest_height_mm: 30
 
 memory:
   path: "data/memory.sqlite3"

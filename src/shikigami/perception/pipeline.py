@@ -3,8 +3,9 @@
 One code path for Pi and Mac — it only sees ``Camera.latest()`` frames, at the
 configured ``detect_hz``. Per cycle: detect on ``lores``, drop cat boxes sitting on
 faces, then update people (tracks, recognition on ``main``, arrive/leave events) and
-feed a pending face enrollment. Consumers read ``latest()`` / ``drain_events()``
-without blocking.
+feed a pending face enrollment. The optional ``ObjectWatcher`` (COCO objects) runs in
+its own slower thread; each result carries its newest view. Consumers read
+``latest()`` / ``drain_events()`` without blocking.
 """
 
 from __future__ import annotations
@@ -21,6 +22,8 @@ import numpy as np
 
 from ..hal.interfaces import Camera, Frame
 from .detectors import Detection, Detector
+from .objects import STALE_S as OBJECTS_STALE_S
+from .objects import ObjectsView, ObjectWatcher
 from .people import PeopleTracker, PersonView, largest_face
 
 CAT_STABLE_FRAMES = 3  # a cat must be detected this many cycles in a row to count
@@ -35,24 +38,37 @@ class PerceptionResult:
     detect_ms: float = 0.0
     people: tuple[PersonView, ...] = field(default_factory=tuple)
     cats_in_view: int | None = None  # stable cats; None = count raw cat detections
+    objects: ObjectsView | None = None  # newest COCO view (own thread, slower)
 
     def of(self, label: str) -> list[Detection]:
         return [d for d in self.detections if d.label == label]
 
+    def fresh_objects(self, now: float) -> ObjectsView | None:
+        o = self.objects
+        return o if o is not None and now - o.t <= OBJECTS_STALE_S else None
+
     def preview_detections(self) -> list[Detection]:
-        """Boxes for the preview: faces labeled with who they are."""
-        if not self.people:
-            return list(self.detections)
-        return [p.as_detection() for p in self.people] + [
-            d for d in self.detections if d.label != "face"
-        ]
+        """Boxes for the preview: faces labeled with who they are, then objects."""
+        faces = [p.as_detection() for p in self.people] if self.people else self.of("face")
+        rest = [d for d in self.detections if d.label != "face"]
+        if self.objects is not None:
+            rest += [d for d in self.objects.detections if self.objects.count(d.label)]
+        return faces + rest
 
 
 STALE_S = 1.0  # a result older than this says nothing about now
+MAX_THINGS = 8  # in_view lists at most this many object kinds
 
 
 def _plural(n: int, one: str, many: str) -> str:
     return f"{n} {one if n == 1 else many}"
+
+
+def known_in_view(res: PerceptionResult | None, now: float) -> list[str]:
+    """Names of the recognized faces in a fresh result, largest face first, no repeats."""
+    if res is None or now - res.t > STALE_S:
+        return []
+    return list(dict.fromkeys(p.name for p in res.people if p.name))
 
 
 def describe_view(res: PerceptionResult | None, now: float, camera_on: bool = True) -> str:
@@ -62,20 +78,41 @@ def describe_view(res: PerceptionResult | None, now: float, camera_on: bool = Tr
     if res is None or now - res.t > STALE_S:
         return "camera not working"
     names = [p.name for p in res.people] if res.people else [None] * len(res.of("face"))
-    cats = res.cats_in_view if res.cats_in_view is not None else len(res.of("cat"))
+    objs = res.fresh_objects(now)
+    if objs is not None:
+        cats = objs.count("cat")
+    else:
+        cats = res.cats_in_view if res.cats_in_view is not None else len(res.of("cat"))
     parts = []
     if names:
         parts.append(_plural(len(names), "face", "faces"))
+    if objs is not None:
+        # The body detector also sees people who face away; faces cover the rest.
+        hidden = objs.count("person") - len(names)
+        if hidden > 0:
+            parts.append(_plural(hidden, "person", "people") + " without a visible face")
     if cats:
         parts.append(_plural(cats, "cat", "cats"))
-    if not parts:
-        return "nothing"
     if names:
         known = [n for n in names if n]
         unknown = len(names) - len(known)
         who = known + ([f"{unknown} unknown" if known else "unknown"] if unknown else [])
         parts.append("who: " + " + ".join(who))
-    return ", ".join(parts)
+    things = []
+    if objs is not None:
+        best = {}
+        for d in objs.detections:
+            best[d.label] = max(best.get(d.label, 0.0), d.score)
+        for label, n in sorted(objs.present, key=lambda p: -best.get(p[0], 0.0)):
+            if label not in ("person", "cat"):
+                things.append(label if n == 1 else f"{n}x {label}")
+    if not parts and not things:
+        return "nothing"
+    out = ", ".join(parts)
+    if things:
+        listed = ", ".join(things[:MAX_THINGS])
+        out = f"{out}; things: {listed}" if out else f"things: {listed}"
+    return out
 
 
 def suppress_cats_on_faces(dets: list[Detection]) -> list[Detection]:
@@ -122,10 +159,12 @@ class Perception:
         detect_hz: float = 10.0,
         log: logging.Logger | None = None,
         people: PeopleTracker | None = None,
+        objects: ObjectWatcher | None = None,
     ) -> None:
         self._camera = camera
         self.detector = detector
         self.people = people
+        self.objects = objects
         self._events: collections.deque[tuple[str, dict]] = collections.deque(maxlen=100)
         self._enroll: EnrollRequest | None = None
         self._cat_streak = 0
@@ -161,6 +200,7 @@ class Perception:
             detect_ms=ms,
             people=tuple(people),
             cats_in_view=len(cats) if self._cat_streak >= CAT_STABLE_FRAMES else 0,
+            objects=self.objects.latest() if self.objects is not None else None,
         )
         with self._lock:
             self._latest = res
@@ -174,6 +214,8 @@ class Perception:
         with self._lock:
             out = list(self._events)
             self._events.clear()
+        if self.objects is not None:
+            out += self.objects.drain_events()
         return out
 
     def request_enroll(self, samples: int = 5, timeout: float = 4.0) -> EnrollRequest:
@@ -251,6 +293,8 @@ class Perception:
         self._running = True
         self._thread = threading.Thread(target=self._run, name="perception", daemon=True)
         self._thread.start()
+        if self.objects is not None:
+            self.objects.start()
         self._log.info(
             "perception: %s @ %.0f Hz",
             getattr(self.detector, "name", type(self.detector).__name__),
@@ -259,6 +303,8 @@ class Perception:
 
     def stop(self) -> None:
         self._running = False
+        if self.objects is not None:
+            self.objects.stop()
         t = self._thread
         if t is not None:
             t.join(1.0)

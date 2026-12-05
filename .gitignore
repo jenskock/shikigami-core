@@ -15,3 +15,5 @@ dist/
 /data/
 /logs/
 *.sqlite3
+voice-samples/
+.claude/settings.local.json

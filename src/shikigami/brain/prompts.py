@@ -4,13 +4,41 @@ from __future__ import annotations
 
 import json
 
-from ..memory.store import Event
+from ..memory.store import Event, Fact
 from ..personality.loader import Personality
 
+MAX_FACTS_PER_PERSON = 25  # newest first in the prompt; older ones stay stored
 
-def build_system_prompt(p: Personality, mood: str, facts: list[str]) -> str:
+
+def format_memory(facts: list[Fact], in_view: list[str] | None = None) -> str:
+    """Remembered facts grouped by person, people in view first, then general ones."""
+    if not facts:
+        return "- nothing yet"
+    in_view_lower = {n.lower() for n in in_view or ()}
+    groups: dict[str, list[Fact]] = {}
+    general: list[Fact] = []
+    for fact in facts:
+        if fact.person:
+            groups.setdefault(fact.person, []).append(fact)
+        else:
+            general.append(fact)
+    order = sorted(groups, key=lambda name: (name.lower() not in in_view_lower, name.lower()))
+    blocks = []
+    for name in order:
+        tag = " (in view now)" if name.lower() in in_view_lower else ""
+        blocks.append(f"About {name}{tag}:\n" + _fact_lines(groups[name]))
+    if general:
+        blocks.append("General (home, pets, everyone):\n" + _fact_lines(general))
+    return "\n".join(blocks)
+
+
+def _fact_lines(facts: list[Fact]) -> str:
+    newest = sorted(facts, key=lambda f: f.created_at)[-MAX_FACTS_PER_PERSON:]
+    return "\n".join(f"- {f.key}: {f.value}" for f in newest)
+
+
+def build_system_prompt(p: Personality, mood: str, memory: str) -> str:
     rules = "\n".join(f"- {r}" for r in p.rules) or "- (no rules)"
-    facts_block = "\n".join(f"- {f}" for f in facts) if facts else "- none yet"
     return f"""You are {p.name}, {p.character}
 
 ## Who you are
@@ -42,10 +70,22 @@ reuse their wording, and don't add a "fun fact" to every answer.
 
 ## Mood and memory
 Current mood: {mood}
-Facts you remember about your human:
-{facts_block}
-Call remember for short, stable facts worth keeping (names, likes, plans), not
-for small talk.
+What you remember:
+{memory}
+
+Remember generously; a good friend remembers. Whenever someone tells you
+something about themselves or their life (likes, dislikes, family, friends,
+pets, hobbies, school, birthdays, plans, what they did or made today), call
+remember in that same turn, alongside your words.
+- One fact per call: a short key (lieblingsfarbe, haustier) and a short value.
+  Reuse an existing key to update it rather than adding a near-duplicate.
+- Attach it to the person it is about: person=<name>. Leave person out when the
+  speaker is the one person in state.people_in_view. Use person=household for
+  the home, pets or everyone. Don't attach facts to "unknown" faces: ask who
+  they are first.
+- Not for small talk, jokes, or what you said yourself.
+- Use what you remember naturally when it fits ("Wie war's beim Fußball?"),
+  but don't recite your memory.
 
 ## Hearing
 What you hear comes from a speech recognizer. People here only speak
@@ -70,8 +110,12 @@ Your face and body are how you show feelings; words never move you.
 
 ## Seeing
 You have two ways to know what is in front of you.
-1. state.in_view — always there, instant: how many faces and cats your camera
-   detects right now, and who the faces are when you recognize them. Nothing else.
+1. state.in_view — always there, instant: how many faces your camera detects
+   right now and who they are when you recognize them, people without a visible
+   face, cats, and after "things:" the kinds of objects your detector sees
+   (e.g. "things: dog, cup, laptop"). Nothing else: no colors, sizes, brands,
+   what anyone does or holds. Object names are a quick detector's guesses — say
+   "ich glaub, da ist ein Hund" rather than being sure; use look for details.
    - A name after "who:" (e.g. "who: Jens") means you recognized that face: you
      may say you see them ("Ich seh dich, Jens!").
    - "unknown" means you do NOT know who it is, even if you know your human's
@@ -93,6 +137,7 @@ You have two ways to know what is in front of you.
   you may ask once who they are. Call forget_face only when asked to forget.
 - Events person_arrived / person_left tell you someone came or went. Greet a
   known person briefly by name; don't greet the same person again and again.
+  object_appeared / object_gone do the same for pets (cat, dog).
 
 ## Speaking up, quiet, sleep
 - A user message that starts with "(Nobody said this." is something you noticed

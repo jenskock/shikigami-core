@@ -51,7 +51,7 @@ setup-piper: ## install piper-tts + German voice, start the TTS server (on jeskt
 setup-whisper: ## install faster-whisper-server, start OpenAI-compatible STT on :8000 (on jesktop)
 	bash scripts/setup-whisper.sh
 
-setup-vision: ## download vision models (YuNet faces, SFace recognition) into data/models
+setup-vision: ## download vision models (YuNet faces, SFace recognition, NanoDet objects) into data/models
 	bash scripts/setup-vision.sh
 
 enroll-face: ## learn a face: make enroll-face NAME=Anna (or ARGS=--list / ARGS="--delete Anna")
