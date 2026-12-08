@@ -1,7 +1,7 @@
 # Raspberry Pi / PiCrawler overlay, merged over config/default.yaml.
 # Used on the robot via SHIKIGAMI_CONFIG=config/pi.yaml (scripts/deploy.sh sets it).
-# No display attached yet: no face or preview window, everything runs headless
-# over ssh. Camera, face tracking and recognition stay on.
+# No Qt face or preview window (headless over ssh); the eyes go to the 1.3" OLED
+# behind the visor (see `oled:` in default.yaml). Camera, face tracking and recognition stay on.
 backend: picrawler # real SunFounder Picrawler; falls back to SoftPicrawler without the libs
 log_level: INFO
 

@@ -159,6 +159,11 @@ class Expression(abc.ABC):
     @abc.abstractmethod
     async def stop(self) -> None: ...
 
+    @property
+    def current_emotion(self) -> str:
+        """Emotion currently shown, for status displays (web page, logs)."""
+        return "neutral"
+
 
 @dataclass
 class HAL:

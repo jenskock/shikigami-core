@@ -31,7 +31,7 @@ def test_parse_move():
 def test_parse_move_defaults():
     a = parse_tool_call("move", {"motion": "sit"})
     assert isinstance(a, MoveAction)
-    assert a.direction == "forward" and a.speed == 0.5 and a.duration_s is None
+    assert a.direction == "forward" and a.speed == 1.0 and a.duration_s is None
     assert a.steps is None
 
 

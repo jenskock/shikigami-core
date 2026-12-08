@@ -38,7 +38,7 @@ class MoveAction(BaseModel):
     type: Literal[ActionType.MOVE] = ActionType.MOVE
     motion: str = "walk"  # walk|turn|sit|stand|lie|wag|look_at|stop|dance|wave|…
     direction: str = "forward"  # forward|back|left|right
-    speed: float = 0.5
+    speed: float = 1.0
     duration_s: float | None = None
     steps: int | None = None  # gait cycles for walk/turn (e.g. "3 Schritte" → 3)
     angle_deg: float | None = None

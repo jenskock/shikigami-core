@@ -95,12 +95,14 @@ class PiDogExpression(Expression):
     def __init__(self, dog: Any, log: logging.Logger) -> None:
         self._dog = dog
         self._log = log
+        self._emotion = "neutral"
 
     async def start(self) -> None: ...
     async def update(self, dt_s: float) -> None: ...
 
     async def emote(self, name: str) -> None:
         self._log.info("[pidog] emote %s", name)
+        self._emotion = name.lower().strip()
         raise NotImplementedError("map emote() to pidog eye-expression/sound API")
 
     async def set_mood(self, mood: str) -> None:
@@ -108,6 +110,10 @@ class PiDogExpression(Expression):
 
     async def speak_visual(self, active: bool) -> None: ...
     async def stop(self) -> None: ...
+
+    @property
+    def current_emotion(self) -> str:
+        return self._emotion
 
 
 class PiDogSensors(Sensors):

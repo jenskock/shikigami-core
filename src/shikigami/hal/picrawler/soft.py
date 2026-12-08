@@ -649,7 +649,7 @@ class SoftPicrawler:
         if self.on_pose is not None:
             self.on_pose()
         if self.realtime:
-            time.sleep(keyframe_secs(max_delta, speed) / self._playback_speed())
+            time.sleep(keyframe_secs(max_delta, speed, self.max_dps) / self._playback_speed())
         return list(translate)
 
     def do_step(self, _step: str | list, speed: int = 50, israise: bool = False) -> None:
@@ -687,7 +687,7 @@ class SoftPicrawler:
             return
 
         max_delta = max(abs(a - b) for a, b in zip(angles, start_angles, strict=True))
-        duration = keyframe_secs(max_delta, speed) / self._playback_speed()
+        duration = keyframe_secs(max_delta, speed, self.max_dps) / self._playback_speed()
         n = max(1, int(round(duration * max(1.0, float(self.display_hz)))))
         step_dt = duration / n
         for i in range(1, n + 1):

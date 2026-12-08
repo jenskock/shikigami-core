@@ -70,6 +70,7 @@ BEDTIME_WORDS = re.compile(
 )
 _SLEEP_START_DELAY_S = 1.0
 _SLEEP_SPEECH_WAIT_S = 15.0
+_POWER_NOTE_GAP_S = 120.0  # at most one "battery weak" line this often
 
 
 # Strong faces only: the LLM emotes every turn, and constant gestures read as fidgeting.
@@ -102,7 +103,9 @@ class App:
         self.memory = memory
         self.bus = bus
         self.log = log or logging.getLogger("shikigami.app")
-        self._ui_state: SimState | None = getattr(hal, "state", None)
+        # Backends with a dashboard share their SimState; on the others (pidog) the app
+        # owns one so status/heard/latency/mic still reach the camera web page.
+        self._ui_state: SimState = getattr(hal, "state", None) or SimState(backend=hal.backend)
         self._dashboard = getattr(hal, "dashboard", None)
         self._reflex: ReflexLoop | None = None
         self.perception: Perception | None = None
@@ -118,6 +121,8 @@ class App:
         self._last_gesture: tuple[str, float] | None = None
         self._last_heard = ""
         self._sleep_task: asyncio.Task | None = None
+        self._last_power_note = float("-inf")
+        self._notes: set[asyncio.Task] = set()  # spoken power warnings in flight
         self._stop_event = asyncio.Event()
         self.voice: VoiceSession | None = None
         self._use_voice = use_voice
@@ -125,6 +130,7 @@ class App:
 
     async def start(self) -> None:
         await self.hal.start()
+        self._watch_power()
         if self._dashboard is not None:
             dash = self._dashboard
             dash.on_submit = lambda line: asyncio.create_task(self._submit_text(line))
@@ -222,6 +228,7 @@ class App:
             quality=wcfg.quality,
             detections=detections,
             view=lambda: self._state_dict()["in_view"],
+            ui_state=self._ui_status,
             sensors=self.hal.sensors.read,
             on_sleep=lambda: self._start_sleep(check_words=False),
             log=logging.getLogger("shikigami.webcam"),
@@ -375,6 +382,19 @@ class App:
         await self.hal.stop()
         self.memory.close()
 
+    def _ui_status(self) -> dict[str, str]:
+        """The sim dashboard's status rows (mood/face/motion/...), for the web page."""
+        st = self._ui_state
+        return {
+            "mood": st.mood or "—",
+            "face": self.hal.expression.current_emotion or "—",
+            "motion": st.last_motion or "—",
+            "status": st.status or "—",
+            "heard": (st.last_heard or "—")[:48],
+            "latency": (st.last_latency or "—")[:48],
+            "mic": "muted" if st.mic_muted else (st.mic or "—"),
+        }
+
     def _state_dict(self) -> dict[str, Any]:
         state: dict[str, Any] = {
             "backend": self.hal.backend,
@@ -390,6 +410,9 @@ class App:
         state["in_view"] = describe_view(latest, now, camera_on=perception is not None)
         if names := known_in_view(latest, now):
             state["people_in_view"] = names
+        power = getattr(self.hal, "power", None)
+        if power is not None and (reason := power.refuse_reason()):
+            state["power"] = reason
         return state
 
     def _memory_person(self, person: str | None) -> str | None:
@@ -476,6 +499,40 @@ class App:
             self._start_sleep()
         else:
             assert_never(action)
+
+    def _watch_power(self) -> None:
+        """Brownout guard events (guard thread) -> a spoken line, and bed when nearly empty."""
+        power = getattr(self.hal, "power", None)
+        if power is None:
+            return
+        loop = asyncio.get_running_loop()
+        power.on_dip = lambda: loop.call_soon_threadsafe(self._on_power_dip)
+        power.on_critical = lambda v: loop.call_soon_threadsafe(self._on_battery_critical, v)
+
+    def _on_power_dip(self) -> None:
+        now = time.monotonic()
+        if now - self._last_power_note < _POWER_NOTE_GAP_S:
+            return
+        self._last_power_note = now
+        self._say_soon(
+            "Your power just dipped too low, so you stopped moving to stay safe. "
+            "Say in one short sentence that your battery is weak and you need a short break."
+        )
+
+    def _on_battery_critical(self, volts: float) -> None:
+        self._say_soon(
+            f"Your battery is almost empty ({volts:.1f} V). Say in one short sentence "
+            "that you have to lie down and switch off now, and ask to be charged."
+        )
+        self._start_sleep(check_words=False)
+
+    def _say_soon(self, note: str) -> None:
+        voice = self.voice
+        if voice is None:
+            return
+        task = asyncio.create_task(voice.notice(note), name="power-note")
+        self._notes.add(task)
+        task.add_done_callback(self._notes.discard)
 
     def _start_sleep(self, *, check_words: bool = True) -> None:
         """Rest and power off. Voice needs the human's words; the web button doesn't."""

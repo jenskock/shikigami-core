@@ -52,15 +52,15 @@ CONTACT_EPS_MM = 3.0
 Vec3 = tuple[float, float, float]
 
 
-def keyframe_secs(max_delta_deg: float, speed: float) -> float:
+def keyframe_secs(max_delta_deg: float, speed: float, max_dps: float = SERVO_MAX_DPS) -> float:
     """How long ``servo_move`` takes for a keyframe whose largest joint change is given."""
     speed = max(0.0, min(100.0, float(speed)))
     max_delta = int(abs(max_delta_deg))  # robot_hat truncates the same way
     if max_delta == 0:
         return SERVO_STEP_S
     total_ms = -9.9 * speed + 1000.0
-    if max_delta / total_ms * 1000.0 > SERVO_MAX_DPS:
-        total_ms = max_delta / SERVO_MAX_DPS * 1000.0
+    if max_delta / total_ms * 1000.0 > max_dps:
+        total_ms = max_delta / max_dps * 1000.0
     return max(1, int(total_ms / (SERVO_STEP_S * 1000.0))) * SERVO_STEP_S
 
 

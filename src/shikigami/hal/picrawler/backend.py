@@ -21,8 +21,11 @@ from ..sim.dashboard import SimDashboard
 from ..sim.expression import SimExpression
 from ..sim.sensors import SimSensors
 from ..sim.state import SimState
+from . import gaits
 from .battery import BatteryMonitor, robot_hat_volts
-from .motion import _IDLE_STAND, PicrawlerMotion
+from .motion import PicrawlerMotion
+from .oled import OledExpression, Sh1106, open_i2c
+from .power import PowerGuard, pi_undervoltage
 from .soft import SoftPicrawler
 from .ultrasonic import UltrasonicReader, robot_hat_reader
 
@@ -50,6 +53,7 @@ class PicrawlerExpression(Expression):
     def __init__(self, log: logging.Logger, inner: Expression | None = None) -> None:
         self._log = log
         self._inner = inner
+        self._emotion = "neutral"
 
     async def start(self) -> None:
         if self._inner is not None:
@@ -61,6 +65,7 @@ class PicrawlerExpression(Expression):
 
     async def emote(self, name: str) -> None:
         self._log.info("[picrawler] emote %s", name)
+        self._emotion = name.lower().strip()
         if self._inner is not None:
             await self._inner.emote(name)
 
@@ -76,6 +81,12 @@ class PicrawlerExpression(Expression):
     async def stop(self) -> None:
         if self._inner is not None:
             await self._inner.stop()
+
+    @property
+    def current_emotion(self) -> str:
+        if self._inner is not None:
+            return self._inner.current_emotion
+        return self._emotion
 
 
 class PicrawlerSensors(Sensors):
@@ -110,6 +121,25 @@ def _make_battery(log: logging.Logger) -> BatteryMonitor | None:  # pragma: no c
     return BatteryMonitor(read_volts, log=logging.getLogger("shikigami.battery"))
 
 
+def _make_power_guard(
+    cfg, battery: BatteryMonitor | None, log: logging.Logger
+) -> PowerGuard | None:  # pragma: no cover - Pi
+    pcfg = cfg.power
+    if not pcfg.guard:
+        return None
+    undervolt = pi_undervoltage()
+    if undervolt is None:
+        log.warning("power guard: no under-voltage sensor found; battery checks only")
+    return PowerGuard(
+        undervolt,
+        battery,
+        min_move_v=pcfg.min_move_v,
+        critical_v=pcfg.critical_v,
+        dip_hold_s=pcfg.dip_hold_s,
+        log=logging.getLogger("shikigami.power"),
+    )
+
+
 def _make_ultrasonic(cfg, log: logging.Logger) -> UltrasonicReader | None:  # pragma: no cover
     ucfg = cfg.ultrasonic
     if not ucfg.enabled:
@@ -125,11 +155,33 @@ def _make_ultrasonic(cfg, log: logging.Logger) -> UltrasonicReader | None:  # pr
     )
 
 
+def _make_oled(cfg, log: logging.Logger) -> Expression | None:  # pragma: no cover - Pi
+    ocfg = cfg.oled
+    if not ocfg.enabled:
+        return None
+    try:
+        write, close = open_i2c(ocfg.bus, ocfg.address)
+    except OSError as exc:
+        log.warning("oled off (i2c-%s @ 0x%02x): %s", ocfg.bus, ocfg.address, exc)
+        return None
+    eyes_cfg = EyesConfig.from_mapping(cfg.eyes.model_dump()).apply_personality()
+    log.info("oled: SH1106 on i2c-%s @ 0x%02x", ocfg.bus, ocfg.address)
+    return OledExpression(
+        Sh1106(write, rotate_180=ocfg.rotate_180, contrast=ocfg.contrast),
+        eyes_cfg=eyes_cfg,
+        eye_size=ocfg.eye_size,
+        threshold=ocfg.threshold,
+        log=logging.getLogger("shikigami.oled"),
+        close=close,
+    )
+
+
 class PicrawlerHAL(HAL):
     """Real Picrawler on Pi; SoftPicrawler + sim chrome when libs are missing."""
 
     _stand_on_start = False
-    _sensor_readers: list[UltrasonicReader | BatteryMonitor] = []
+    _sensor_readers: list[UltrasonicReader | BatteryMonitor | PowerGuard] = []
+    power: PowerGuard | None = None
 
     def __init__(self, cfg) -> None:
         log = logging.getLogger("shikigami.picrawler")
@@ -160,8 +212,7 @@ class PicrawlerHAL(HAL):
             )
             crawler.get_playback_speed = lambda: float(self.state.playback_speed)
             crawler.realtime = False
-            crawler.do_step("stand", 80)
-            motion._place_legs(_IDLE_STAND, 80)
+            crawler.do_step(gaits.x_frame(), 80)
             motion._publish("stand")
             crawler.realtime = True
             super().__init__(
@@ -182,9 +233,16 @@ class PicrawlerHAL(HAL):
 
         self.state = None
         self.dashboard = None
-        motion = PicrawlerMotion(crawler, log, state=None, rest_height_mm=cfg.power.rest_height_mm)
         sensors = PicrawlerSensors(
             ultrasonic=_make_ultrasonic(cfg, log), battery=_make_battery(log)
+        )
+        self.power = _make_power_guard(cfg, sensors.battery, log)
+        motion = PicrawlerMotion(
+            crawler,
+            log,
+            state=None,
+            rest_height_mm=cfg.power.rest_height_mm,
+            power=self.power,
         )
         super().__init__(
             backend="picrawler",
@@ -192,9 +250,11 @@ class PicrawlerHAL(HAL):
             camera=make_camera(cfg, on_robot=True, log=log),
             audio=SimAudio.from_sim_config(cfg.sim, log=log),
             sensors=sensors,
-            expression=PicrawlerExpression(log),
+            expression=PicrawlerExpression(log, inner=_make_oled(cfg, log)),
         )
-        self._sensor_readers = [r for r in (sensors.ultrasonic, sensors.battery) if r is not None]
+        self._sensor_readers = [
+            r for r in (sensors.ultrasonic, sensors.battery, self.power) if r is not None
+        ]
         # Picrawler() leaves every servo at 0°, which looks switched off.
         self._stand_on_start = True
         self._log = log

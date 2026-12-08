@@ -163,6 +163,18 @@ class UltrasonicConfig(BaseModel):
     max_cm: float = 300.0  # farther readings are dropped as unreliable
 
 
+class OledConfig(BaseModel):
+    """1.3" SH1106 I2C OLED behind the PiCrawler visor (eyes). Real robot only."""
+
+    enabled: bool = True
+    bus: int = 1  # /dev/i2c-<bus>
+    address: int = 0x3C
+    rotate_180: bool = False  # flip if the eyes are upside down after mounting
+    contrast: int = 207  # 0..255
+    eye_size: float = 2.2  # eye scale vs. the 64 px screen height
+    threshold: int = 90  # 0..255: RGB brightness that lights a pixel
+
+
 class ReflexConfig(BaseModel):
     hz: float = 20.0
     obstacle_cm: float = 25.0
@@ -176,6 +188,11 @@ class PowerConfig(BaseModel):
     # Sleep / power-off pose: the normal X stand, body lowered so the feet sit this many
     # mm below the hips (standing = 50). Below 25 the femur servos hit their limit.
     rest_height_mm: float = Field(default=30.0, ge=25.0, le=50.0)
+    # Brownout guard (real PiCrawler only), see hal/picrawler/power.py.
+    guard: bool = True
+    min_move_v: float = 7.2  # below: no walk, turn, dance or push-ups
+    critical_v: float = 6.6  # below: lie down and power off cleanly
+    dip_hold_s: float = 30.0  # after a Pi under-voltage alarm: no moves this long
 
 
 class MemoryConfig(BaseModel):
@@ -219,6 +236,7 @@ class Config(BaseModel):
     attention: AttentionConfig = Field(default_factory=AttentionConfig)
     reflexes: ReflexConfig = Field(default_factory=ReflexConfig)
     ultrasonic: UltrasonicConfig = Field(default_factory=UltrasonicConfig)
+    oled: OledConfig = Field(default_factory=OledConfig)
     power: PowerConfig = Field(default_factory=PowerConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     personality: PersonalityRef = Field(default_factory=PersonalityRef)

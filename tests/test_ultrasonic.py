@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from shikigami.app.bus import EventBus
 from shikigami.config import Config, ReflexConfig
 from shikigami.hal.interfaces import Motion, SensorReading
+from shikigami.hal.picrawler import gaits
 from shikigami.hal.picrawler.backend import PicrawlerSensors
 from shikigami.hal.picrawler.motion import PicrawlerMotion
 from shikigami.hal.picrawler.ultrasonic import UltrasonicReader
@@ -71,26 +72,24 @@ def test_background_thread_feeds_sensor_reading():
 
 
 class FakeCrawler:
-    """One gait step takes 50 ms; records what ran."""
+    """Every keyframe takes 5 ms; records what ran."""
 
     def __init__(self) -> None:
-        self.actions: list[str] = []
-        self.steps: list[str] = []
-        self.stand_position = 0
+        self.steps: list = []
+        self.max_dps = 428.0
+        self.current_coord = gaits.x_frame()
 
     def current_step_all_leg_value(self):
-        return [[60.0, 0.0, -30.0]] * 4  # crouched: no leg placing around the gaits
+        return [list(leg) for leg in self.current_coord]
 
-    def do_action(self, name, step=1, speed=50):
-        for _ in range(step):
-            time.sleep(0.05)
-            self.actions.append(name)
-
-    def do_step(self, name, speed=50):
-        self.steps.append(name)
+    def do_step(self, step, speed=50):
+        time.sleep(0.005)
+        self.steps.append(step)
+        if isinstance(step, list):
+            self.current_coord = [list(leg) for leg in step]
 
 
-def test_stop_interrupts_a_long_walk_between_steps():
+def test_stop_interrupts_a_long_walk_between_cycles():
     crawler = FakeCrawler()
     motion = PicrawlerMotion(crawler, LOG)
 
@@ -105,8 +104,9 @@ def test_stop_interrupts_a_long_walk_between_steps():
         assert not motion.moving and motion.heading is None
 
     asyncio.run(go())
-    assert 1 <= len(crawler.actions) <= 5
-    assert crawler.steps == ["stand"]
+    cycle = len(gaits.walk_cycle())
+    assert 1 <= len(crawler.steps) // cycle <= 5
+    assert crawler.current_coord == gaits.x_frame()  # stopped back in the X
 
 
 def test_heading_backward_and_turn():

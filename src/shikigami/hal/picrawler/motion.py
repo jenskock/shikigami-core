@@ -6,13 +6,18 @@ Crawler calls run one at a time behind a lock, in a worker thread.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
 import logging
+import math
 import threading
 import time
+from collections.abc import Iterator
 from typing import Any, Protocol
 
 from ..interfaces import Motion
 from ..sim.state import SimState
+from . import gaits
 from .kinematics import (
     BodyPose,
     Leveler,
@@ -21,16 +26,15 @@ from .kinematics import (
     stance_odometry,
     support_plane,
 )
+from .power import PowerGuard, PowerLow
 from .soft import SERVO_LABELS, MoveList, SoftPicrawler
 
 
 class _CrawlerLike(Protocol):
-    stand_position: int
     current_coord: list
     servo_positions: list[float]
     max_dps: float
 
-    def do_action(self, motion_name: str, step: int = 1, speed: int = 50) -> None: ...
     def do_step(self, _step: str | list, speed: int = 50, israise: bool = False) -> None: ...
     def current_step_all_leg_angle(self) -> list[float]: ...
     def current_step_all_leg_value(self) -> list[list[float]]: ...
@@ -38,40 +42,22 @@ class _CrawlerLike(Protocol):
     def limit_angle(self, angles: list[float]) -> tuple[bool, list[float]]: ...
 
 
-_LIE_STEP = [
-    [45.0, 45.0, -20.0],
-    [45.0, 0.0, -20.0],
-    [45.0, 0.0, -20.0],
-    [45.0, 45.0, -20.0],
-]
-
-
 def hal_speed_to_sdk(speed: float) -> int:
     return int(max(0.0, min(1.0, float(speed))) * 100)
 
 
-# SunFounder's gaits and gestures start from one of these two uneven shapes (two legs
-# sideways, two at 45°), picked by ``stand_position``.
-_STAND_SHAPES = (
-    [[45.0, 45.0, -50.0], [45.0, 0.0, -50.0], [45.0, 0.0, -50.0], [45.0, 45.0, -50.0]],
-    [[45.0, 0.0, -50.0], [45.0, 45.0, -50.0], [45.0, 45.0, -50.0], [45.0, 0.0, -50.0]],
-)
-# Idle stand: all four legs at 45° (every coxa at 0°). Before an SDK move the legs are
-# stepped into the gait shape, and back into this X afterwards.
-_IDLE_STAND = [[45.0, 45.0, -50.0] for _ in range(4)]
-_STAND_Z = -50.0
-_STEP_LIFT_Z = -30.0  # foot height while a leg is carried to its new spot
-_STEP_SPEED = 60
+_STEP_SPEED = 60  # carrying a stray leg back into the X
 _REST_HEIGHT_MM = 30.0  # rest pose: feet this far below the hips (standing = 50)
 _REST_SPEED = 20
+_POSE_SPEED = 40  # sit, lie, stand, settle
 
-_GAIT_FRAMES = {"forward": 7, "backward": 7, "turn left": 6, "turn right": 6}
 # The dance has 871 keyframes: at speed 50 it takes seven minutes.
-_ACTION_SPEED = {"dance": 100}
-# Flat-out joint speed during the dance browned the Pi out.
-_ACTION_MAX_DPS = {"dance": 200.0}
+_DANCE_SPEED = 100
+# Flat-out joint speed browned the Pi out (dance); walking and turning at speed 1 too.
+_MAX_DPS = 200.0
 # Slower gestures are quieter under speech and draw less current (~650 ms per keyframe).
 _GESTURE_SPEED = 35
+_LOOKS = {"look up": "up", "look down": "down", "look left": "left", "look right": "right"}
 
 # Standing up with all 12 servos at once browned the Pi out (shared 5 V), so from
 # rest the legs are placed one at a time, then the body is lifted slowly.
@@ -87,8 +73,22 @@ _FOLLOW_RELEASE_S = 2.0
 
 
 def cycle_secs(gait: str, speed: float) -> float:
-    frames = _GAIT_FRAMES.get(gait, 7)
-    return frames * keyframe_secs(1.0, hal_speed_to_sdk(speed))
+    """How long one walk or turn cycle takes, with the joint-speed cap gaits run under."""
+    return _cycle_secs("turn" if gait.startswith("turn") else "walk", hal_speed_to_sdk(speed))
+
+
+@functools.cache
+def _cycle_secs(gait: str, sdk_speed: int) -> float:
+    frames = gaits.turn_cycle() if gait == "turn" else gaits.walk_cycle()
+    ik = SoftPicrawler()
+    total = 0.0
+    prev = [a for leg in gaits.x_frame() for a in ik.coord2polar(list(leg))]
+    for frame in frames:
+        angles = [a for leg in frame for a in ik.coord2polar(list(leg))]
+        delta = max(abs(a - b) for a, b in zip(angles, prev, strict=True))
+        total += keyframe_secs(delta, sdk_speed, _MAX_DPS)
+        prev = angles
+    return total
 
 
 def steps_for_duration(
@@ -96,7 +96,7 @@ def steps_for_duration(
     *,
     default: int = 1,
     gait: str = "forward",
-    speed: float = 0.5,
+    speed: float = 1.0,
 ) -> int:
     if duration_s is None or duration_s <= 0:
         return default
@@ -110,9 +110,11 @@ class PicrawlerMotion(Motion):
         log: logging.Logger,
         state: SimState | None = None,
         rest_height_mm: float = _REST_HEIGHT_MM,
+        power: PowerGuard | None = None,
     ) -> None:
         self._c = crawler
         self._rest_z = -float(rest_height_mm)
+        self._power = power
         self._log = log
         self._state = state
         self._moving = False
@@ -208,22 +210,89 @@ class PicrawlerMotion(Motion):
                     self._follow_side = None
 
     async def walk(
-        self, direction: str = "forward", speed: float = 0.5, duration_s: float | None = None
+        self, direction: str = "forward", speed: float = 1.0, duration_s: float | None = None
     ) -> None:
+        self._check_power()
         name = "backward" if direction in ("back", "backward") else "forward"
         steps = steps_for_duration(duration_s, gait=name, speed=speed)
+        cycle = gaits.walk_cycle(name)
         await self._run(
             f"walk {direction} x{steps} speed={speed:.2f}",
-            self._stepped,
+            self._cycles,
             name,
-            steps,
+            [cycle] * steps,
             hal_speed_to_sdk(speed),
             heading=name,
         )
 
+    async def turn(
+        self,
+        direction: str = "left",
+        angle_deg: float | None = None,
+        speed: float = 1.0,
+        duration_s: float | None = None,
+    ) -> None:
+        self._check_power()
+        if angle_deg is not None:
+            cycles = [gaits.turn_cycle(direction, deg) for deg in gaits.yaw_steps(angle_deg)]
+        else:
+            steps = steps_for_duration(duration_s, gait="turn", speed=speed)
+            cycles = [gaits.turn_cycle(direction)] * steps
+        label = f"turn {direction} x{len(cycles)}"
+        if angle_deg is not None:
+            label += f" {angle_deg:.0f}deg"
+        label += f" speed={speed:.2f}"
+        await self._run(
+            label, self._cycles, "turn", cycles, hal_speed_to_sdk(speed), heading="turn"
+        )
+
+    def _check_power(self) -> None:
+        """Refuse a heavy move (walk, turn, dance, push-ups) on a weak supply."""
+        reason = self._power.refuse_reason() if self._power is not None else None
+        if reason is not None:
+            self._log.warning("[picrawler] move refused: %s", reason)
+            raise PowerLow(reason)
+
+    def _play(self, frames: list[gaits.Frame], speed: int) -> None:
+        for frame in frames:
+            if self._power is not None and self._power.tripped():
+                self._feet_down()
+                raise PowerLow("power dipped too low while moving; stopped and holding still")
+            self._c.do_step(frame, speed)
+
+    def _feet_down(self) -> None:
+        """Put a lifted foot down where it is, so the body rests on all four."""
+        coords = [list(leg) for leg in self._c.current_step_all_leg_value()]
+        ground = min(leg[2] for leg in coords)
+        if any(leg[2] > ground + 3.0 for leg in coords):
+            self._c.do_step([[x, y, ground] for x, y, _z in coords], _POSE_SPEED)
+
+    def _cycles(self, name: str, cycles: list[list[gaits.Frame]], speed: int) -> None:
+        """Gait cycles from the X; ``stop()`` ends them between cycles, back in the X."""
+        self._to_idle()
+        with self._capped_dps():
+            for cycle in cycles:
+                if self._abort.is_set():
+                    self._log.info("[picrawler] %s interrupted", name)
+                    return
+                self._play(cycle, speed)
+
     def _standing(self) -> bool:
         coords = self._c.current_step_all_leg_value()
-        return len(coords) == 4 and all(abs(leg[2] - _STAND_Z) < 3.0 for leg in coords)
+        return len(coords) == 4 and all(abs(leg[2] - gaits.STAND_Z) < 3.0 for leg in coords)
+
+    def _on_x_footprint(self) -> bool:
+        """The feet stand where the X puts them; only the body may be shifted, turned or lowered."""
+        feet = feet_world(self._c.current_step_all_leg_value())
+        if len(feet) != 4:
+            return False
+        home = [gaits.x_body(i) for i in range(4)]
+        for i in range(4):
+            for j in range(i + 1, 4):
+                now = math.dist(feet[i][:2], feet[j][:2])
+                if abs(now - math.dist(home[i], home[j])) > 4.0:
+                    return False
+        return True
 
     def _place_legs(self, target: list[list[float]], speed: int = _STEP_SPEED) -> None:
         """While standing, carry each leg whose foot is elsewhere to ``target``, one at a time.
@@ -236,72 +305,47 @@ class PicrawlerMotion(Motion):
         for i, (leg, goal) in enumerate(zip(current, target, strict=True)):
             if abs(leg[0] - goal[0]) < 1.0 and abs(leg[1] - goal[1]) < 1.0:
                 continue
-            current[i] = [goal[0], goal[1], _STEP_LIFT_Z]
+            current[i] = [goal[0], goal[1], gaits.STEP_LIFT_Z]
             self._c.do_step([list(c) for c in current], speed)
             current[i] = list(goal)
             self._c.do_step([list(c) for c in current], speed)
 
-    def _sdk_move(self, fn: Any, *args: Any, back: bool = True) -> None:
-        """Run an SDK action from the gait's start shape; ``back`` returns to the X stand.
+    def _to_idle(self, speed: int = _POSE_SPEED) -> None:
+        """Into the X stand from wherever the body is.
 
-        Held poses (look up, face follow) pass ``back=False``; settle()/stand() end them.
+        Feet already in the X footprint (look, sit, lie, rest): the body moves back over
+        them. Otherwise (start-up, an unknown pose) stand up, then carry each stray leg.
         """
-        self._place_legs(_STAND_SHAPES[self._c.stand_position & 1])
-        try:
-            fn(*args)
-        finally:
-            if back:
-                self._place_legs(_IDLE_STAND)
+        current = self._c.current_step_all_leg_value()
+        target = gaits.x_frame()
+        if all(math.dist(a, b) < 0.5 for a, b in zip(current, target, strict=False)):
+            return
+        if self._on_x_footprint():
+            self._c.do_step(target, speed)
+            return
+        if not self._standing():
+            self._c.do_step("stand", speed)
+        self._place_legs(target)
 
-    def _stepped(self, name: str, steps: int, sdk_speed: Any) -> None:
-        """``do_action`` one step at a time so ``stop()`` can end it between steps."""
-
-        def run() -> None:
-            for _ in range(steps):
-                if self._abort.is_set():
-                    self._log.info("[picrawler] %s interrupted", name)
-                    return
-                self._c.do_action(name, 1, sdk_speed)
-
-        self._sdk_move(run)
-
-    async def turn(
-        self,
-        direction: str = "left",
-        angle_deg: float | None = None,
-        speed: float = 0.5,
-        duration_s: float | None = None,
-    ) -> None:
-        if angle_deg is not None:
-            name = "turn left angle" if direction == "left" else "turn right angle"
-        else:
-            name = "turn left" if direction == "left" else "turn right"
-        steps = steps_for_duration(duration_s, gait=name.replace(" angle", ""), speed=speed)
-        label = f"turn {direction} x{steps}"
-        if angle_deg is not None:
-            label += f" {angle_deg:.0f}deg"
-        label += f" speed={speed:.2f}"
-        await self._run(label, self._stepped, name, steps, hal_speed_to_sdk(speed), heading="turn")
+    def _pose(self, z: float, speed: int = _POSE_SPEED) -> None:
+        """The X with the body at height ``z`` (sit, lie, rest): the feet stay put."""
+        if not self._on_x_footprint():
+            self._to_idle()
+        self._c.do_step(gaits.x_frame(z), speed)
 
     async def sit(self) -> None:
-        await self._run("sit", self._c.do_step, "sit", 40)
-
-    def _stand_up(self) -> None:
-        """SDK stand-up when not standing, then the legs into the X."""
-        if not self._standing():
-            self._c.do_step("stand", 40)
-        self._place_legs(_IDLE_STAND)
+        await self._run("sit", self._pose, gaits.SIT_Z)
 
     async def stand(self) -> None:
         if isinstance(self._c, SoftPicrawler):
-            await self._run("stand", self._stand_up)
+            await self._run("stand", self._to_idle)
             return
-        target = [list(leg) for leg in _IDLE_STAND]
+        target = gaits.x_frame()
         stand_angles = self._joint_angles(target)
         current = list(self._c.servo_positions)
         near = sum(abs(a - b) for a, b in zip(current, stand_angles, strict=False))
-        if near < _STAND_NEAR_DEG or self._standing():
-            await self._run("stand", self._stand_up)
+        if near < _STAND_NEAR_DEG or self._standing() or self._on_x_footprint():
+            await self._run("stand", self._to_idle)
             return
         crouch = [[x, y, z * _STAND_CROUCH] for x, y, z in target]
         crouch_angles = self._joint_angles(crouch)
@@ -325,20 +369,14 @@ class PicrawlerMotion(Motion):
         return angles
 
     async def lie(self) -> None:
-        await self._run("lie", self._c.do_step, _LIE_STEP, 40)
+        await self._run("lie", self._pose, gaits.LIE_Z)
 
     async def rest(self) -> None:
         """The X stand, slowly lowered towards the floor, then limp for power-off."""
         self._follow_side = None
         if self._follow_task is not None:
             self._follow_task.cancel()
-        lowered = [[x, y, self._rest_z] for x, y, _z in _IDLE_STAND]
-
-        def run() -> None:
-            self._place_legs(_IDLE_STAND)  # feet stay put; only the body goes down
-            self._c.do_step(lowered, _REST_SPEED)
-
-        await self._run("rest pose", run)
+        await self._run("rest pose", self._pose, self._rest_z, _REST_SPEED)
         if isinstance(self._c, SoftPicrawler):
             return
         self._resting = True
@@ -355,11 +393,18 @@ class PicrawlerMotion(Motion):
         self._resting = False
 
     async def wag(self, duration_s: float | None = None) -> None:
-        frames = len(MoveList().wave)
-        steps = 1
+        times = 2
         if duration_s is not None and duration_s > 0:
-            steps = max(1, int(round(duration_s / (frames * keyframe_secs(1.0, 50)))))
-        await self._run("wag/wave", self._sdk_move, self._c.do_action, "wave", steps, 50)
+            per_wave = 2 * keyframe_secs(1.0, _GESTURE_SPEED)
+            times = max(1, int(round(duration_s / per_wave)))
+        await self._run("wag/wave", self._gesture, gaits.wave(times), _GESTURE_SPEED)
+
+    def _gesture(self, frames: list[gaits.Frame], speed: int, *, back: bool = True) -> None:
+        """A gesture from the X; ``back`` ends it in the X, else it is held until settle()."""
+        self._to_idle()
+        self._play(frames, speed)
+        if back:
+            self._to_idle()
 
     async def look_at(self, x: float, y: float) -> None:
         """Point the eyes at (x, y). Never blocks: called from the reflex loop."""
@@ -390,10 +435,8 @@ class PicrawlerMotion(Motion):
         try:
             await self._run(
                 f"look {side} (face)",
-                self._sdk_move,
-                self._c.do_action,
-                f"look {side}",
-                1,
+                self._gesture,
+                [gaits.look(side)],
                 _GESTURE_SPEED,
                 back=False,
             )
@@ -411,45 +454,40 @@ class PicrawlerMotion(Motion):
                 self._follow_side = None
 
     async def settle(self) -> None:
-        """Back to the nearest standing shape, then into the X (``stand`` crouches first)."""
-        current = self._c.current_step_all_leg_value()
-
-        def gap(shape: list[list[float]]) -> float:
-            return sum(
-                abs(a - b)
-                for leg, target in zip(current, shape, strict=False)
-                for a, b in zip(leg, target, strict=False)
-            )
-
-        shape = min((*_STAND_SHAPES, _IDLE_STAND), key=gap)
-
-        def run() -> None:
-            self._c.do_step([list(leg) for leg in shape], _GESTURE_SPEED)
-            self._place_legs(_IDLE_STAND)
-
-        await self._run("settle", run)
+        """Back into the X stand, e.g. after a held look."""
+        await self._run("settle", self._to_idle, _GESTURE_SPEED)
 
     async def stop(self) -> None:
-        self._abort.set()  # a running walk/turn ends after its current step
-        await self._run("stop", self._stand_up)
+        self._abort.set()  # a running walk/turn ends after its current cycle
+        await self._run("stop", self._to_idle)
 
     async def play_action(self, name: str) -> None:
         motion = name.replace("_", " ").strip()
-        speed = _ACTION_SPEED.get(motion, _GESTURE_SPEED)
-        cap = _ACTION_MAX_DPS.get(motion)
-        if cap is None:
-            await self._run(
-                f"action: {motion}", self._sdk_move, self._c.do_action, motion, 1, speed, back=False
-            )
-            return
-        crawler = self._c
+        if motion in _LOOKS:  # held until settle()/stand()
+            frames = [gaits.look(_LOOKS[motion])]
+            await self._run(f"action: {motion}", self._gesture, frames, _GESTURE_SPEED, back=False)
+        elif motion == "wave":
+            await self._run("action: wave", self._gesture, gaits.wave(), _GESTURE_SPEED)
+        elif motion == "push up":
+            self._check_power()
+            await self._run("action: push up", self._gesture, gaits.push_up(), _GESTURE_SPEED)
+        elif motion == "dance":
+            self._check_power()
+            await self._run(f"action: dance (max {_MAX_DPS:.0f} °/s)", self._dance)
+        else:
+            raise ValueError(f"unknown picrawler action: {name!r}")
 
-        def capped() -> None:
-            previous = crawler.max_dps
-            crawler.max_dps = min(previous, cap)
-            try:
-                crawler.do_action(motion, 1, speed)
-            finally:
-                crawler.max_dps = previous
+    def _dance(self) -> None:
+        """SunFounder's dance without its opening sit: every frame already keeps the X."""
+        with self._capped_dps():
+            self._gesture(MoveList().dance, _DANCE_SPEED)
 
-        await self._run(f"action: {motion} (max {cap:.0f} °/s)", self._sdk_move, capped, back=False)
+    @contextlib.contextmanager
+    def _capped_dps(self) -> Iterator[None]:
+        """Joint speed limited to ``_MAX_DPS`` for fast, all-legs moves."""
+        previous = self._c.max_dps
+        self._c.max_dps = min(previous, _MAX_DPS)
+        try:
+            yield
+        finally:
+            self._c.max_dps = previous

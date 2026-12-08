@@ -8,7 +8,8 @@ Routes:
   /              page with the stream and what Kogane sees
   /stream.mjpg   multipart MJPEG (``?boxes=0`` hides detection boxes)
   /snapshot.jpg  one JPEG of the newest frame (``?boxes=0`` likewise)
-  /status.json   frame/client counts, view description, battery and distance
+  /status.json   frame/client counts, view description, battery and distance,
+                 plus the "ui" status rows (mood/face/motion/...) shown on the page
   POST /sleep    put Kogane to bed (servos rest, then power off); needs the
                  ``X-Kogane: sleep`` header so a foreign page cannot trigger it
 """
@@ -41,6 +42,11 @@ PAGE = """<!doctype html>
   body { margin: 0; padding: 16px; display: grid; gap: 12px; justify-items: center; }
   img { max-width: 100%; height: auto; border-radius: 8px; background: #000; }
   #view { font-size: 15px; opacity: .8; min-height: 1.3em; }
+  #panel { display: grid; gap: 4px; width: min(420px, 100%); }
+  #panel .row { display: flex; justify-content: space-between; gap: 16px;
+                padding: 4px 10px; border-radius: 6px; background: rgba(127, 127, 127, .14); }
+  #panel .k { opacity: .6; }
+  #panel .v { font-weight: 600; text-align: right; overflow-wrap: anywhere; }
   #stats { display: flex; gap: 24px; font-size: 15px; font-variant-numeric: tabular-nums; }
   #stats b { font-size: 20px; }
   .low { color: #d33; }
@@ -54,6 +60,15 @@ PAGE = """<!doctype html>
   <span>battery <b id="bat">–</b></span>
   <span>distance <b id="dist">–</b></span>
 </div>
+<div id="panel">
+  <div class="row"><span class="k">Mood</span><span class="v" id="ui-mood">—</span></div>
+  <div class="row"><span class="k">Face</span><span class="v" id="ui-face">—</span></div>
+  <div class="row"><span class="k">Motion</span><span class="v" id="ui-motion">—</span></div>
+  <div class="row"><span class="k">Status</span><span class="v" id="ui-status">—</span></div>
+  <div class="row"><span class="k">Heard</span><span class="v" id="ui-heard">—</span></div>
+  <div class="row"><span class="k">Latency</span><span class="v" id="ui-latency">—</span></div>
+  <div class="row"><span class="k">Mic</span><span class="v" id="ui-mic">—</span></div>
+</div>
 <div id="view"></div>
 <label><input type="checkbox" id="boxes" checked> detection boxes</label>
 <button id="sleep" hidden>Shut down</button>
@@ -66,6 +81,9 @@ PAGE = """<!doctype html>
     try {
       const s = await (await fetch("status.json")).json();
       view.textContent = s.in_view || "";
+      const ui = s.ui || {};
+      for (const k of ["mood", "face", "motion", "status", "heard", "latency", "mic"])
+        $("ui-" + k).textContent = ui[k] || "—";
       const b = s.battery_pct;
       $("bat").textContent = b == null ? "–" : `${b} % (${s.battery_v.toFixed(2)} V)`;
       $("bat").className = b != null && b <= 20 ? "low" : "";
@@ -166,6 +184,7 @@ class CameraWebServer:
         quality: int = 75,
         detections: Callable[[], list[Detection] | None] = lambda: None,
         view: Callable[[], str] = lambda: "",
+        ui_state: Callable[[], dict[str, str]] | None = None,
         sensors: Callable[[], Awaitable[SensorReading]] | None = None,
         on_sleep: Callable[[], None] | None = None,
         log: logging.Logger | None = None,
@@ -174,6 +193,7 @@ class CameraWebServer:
         self.port = port
         self._period = 1.0 / fps if fps > 0 else 0.0
         self._view = view
+        self._ui_state = ui_state
         self._sensors = sensors
         self._on_sleep = on_sleep
         self._log = log or logging.getLogger("shikigami.webcam")
@@ -257,6 +277,7 @@ class CameraWebServer:
                 "size": list(frame.main.shape[1::-1]) if frame is not None else None,
                 "clients": self._clients,
                 "in_view": self._view(),
+                "ui": self._ui_state() if self._ui_state is not None else {},
                 "battery_v": reading.battery_v if reading is not None else None,
                 "battery_pct": reading.battery_pct if reading is not None else None,
                 "distance_cm": round(dist, 1) if dist is not None else None,

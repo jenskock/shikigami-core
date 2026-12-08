@@ -211,8 +211,13 @@ def draw_frame_rgb(
     *,
     circular: bool = False,
     out: np.ndarray | None = None,
+    base: float | None = None,
 ) -> np.ndarray:
-    """Paint pill eyes into an RGB uint8 array of shape (height, width, 3)."""
+    """Paint pill eyes into an RGB uint8 array of shape (height, width, 3).
+
+    Eye size scales with ``base`` (default: the shorter side). Wide screens such
+    as a 128x64 OLED pass a larger base so the eyes are not tiny.
+    """
     if out is None or out.shape != (height, width, 3):
         img = np.zeros((height, width, 3), dtype=np.uint8)
     else:
@@ -221,7 +226,7 @@ def draw_frame_rgb(
 
     cx = width / 2.0
     cy = height / 2.0
-    base = min(width, height)
+    base = float(base) if base else min(width, height)
     gap = 0.185 * base * frame.gap
     eye_ry = 0.15 * base
     for eye, side in ((frame.left, -1.0), (frame.right, 1.0)):

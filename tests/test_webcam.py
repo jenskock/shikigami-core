@@ -126,8 +126,39 @@ def test_status_without_sensors_is_null():
     async def check(client, _server):
         s = await (await client.get("/status.json")).json()
         assert s["battery_pct"] is None and s["distance_cm"] is None
+        assert s["ui"] == {}
 
     _run(FakeCamera(), check)
+
+
+def test_status_includes_ui_rows_and_page_renders_them():
+    cam = FakeCamera()
+    ui = {
+        "mood": "neutral",
+        "face": "happy",
+        "motion": "action: wave",
+        "status": "speaking",
+        "heard": "hi there",
+        "latency": "ttfa=0.4s",
+        "mic": "idle",
+    }
+
+    async def check(client, _server):
+        s = await (await client.get("/status.json")).json()
+        assert s["ui"] == ui
+        body = await (await client.get("/")).text()
+        for key, title in (
+            ("mood", "Mood"),
+            ("face", "Face"),
+            ("motion", "Motion"),
+            ("status", "Status"),
+            ("heard", "Heard"),
+            ("latency", "Latency"),
+            ("mic", "Mic"),
+        ):
+            assert f'id="ui-{key}"' in body and f">{title}<" in body
+
+    _run(cam, check, ui_state=lambda: ui)
 
 
 def test_stream_sends_new_frames_and_counts_clients():

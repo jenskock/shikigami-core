@@ -80,3 +80,7 @@ class SimExpression(Expression):
     async def stop(self) -> None:
         if self._dash is not None:
             await self._dash.stop()
+
+    @property
+    def current_emotion(self) -> str:
+        return self._emotion
