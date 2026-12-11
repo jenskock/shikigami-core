@@ -10,7 +10,9 @@ Every tick the body gets a pose from layers, added up:
   tilted while thinking, moving with its own voice while speaking (``speech_level``),
   and an occasional nod while someone talks for a while;
 - gestures (``gesture``): short procedural curves (nod, tilt, perk, flinch, droop,
-  shake, nuzzle) on top of everything else.
+  shake, nuzzle) on top of everything else;
+- mood (``set_tone``, phase 3): a slow offset in height and head tilt, and the breathing
+  rate and depth (tired = low, slow and deep; lively = higher and quicker).
 
 On the robot the camera sits on the body. A face's image position is measured
 relative to where the body points right now (the whole pose, posture included), so
@@ -95,7 +97,7 @@ def _plateau(u: float, rise: float = 0.25, fall: float = 0.35) -> float:
 # breathing, gaze and posture, and everything still has to fit the IK.
 GestureFn = Callable[[float], BodyPose6]
 GESTURES: dict[str, tuple[float, GestureFn]] = {
-    "nod": (0.5, lambda u: BodyPose6(pitch=-4.0 * _hump(u, 0.4))),
+    "nod": (0.7, lambda u: BodyPose6(pitch=-3.0 * _hump(u, 0.45))),
     "double_nod": (
         0.9,
         lambda u: BodyPose6(pitch=-3.5 * (_hump(u * 2) if u < 0.5 else _hump(u * 2 - 1))),
@@ -145,6 +147,7 @@ class BodySettings:
     conversation: bool = True  # posture per phase, nods, speech wobble
     posture_omega: float = 8.0  # how fast it changes posture (rad/s): ~0.2 s to 63 %
     nod_after_s: float = 2.0  # someone talks this long: nod now and then
+    nod_max_s: float = 20.0  # ...but not beyond this: a phase stuck on "listening" never tics
     nod_every_s: tuple[float, float] = (2.5, 4.5)
     wobble_pitch_deg: float = 2.5  # speech: tilt up with the voice's loudness
     wobble_roll_deg: float = 1.5
@@ -176,6 +179,12 @@ class BodyController:
         self._pyaw = Spring(omega=po)
         self._pbreath = Spring(value=1.0, target=1.0, omega=po)
         self._level = Spring(omega=18.0)  # speech loudness, smoothed
+        self._tz = Spring(omega=1.0)  # mood: slow, over seconds
+        self._tpitch = Spring(omega=1.0)
+        self._breath_rate = 1.0
+        self._breath_depth = 1.0
+        self._tone_rate = 1.0
+        self._tone_depth = 1.0
         self._t = 0.0
         self._phase_t0 = 0.0
         self._breath_phase = 0.0
@@ -229,6 +238,15 @@ class BodyController:
             else math.inf
         )
 
+    def set_tone(
+        self, z: float = 0.0, pitch: float = 0.0, breath_rate: float = 1.0, depth: float = 1.0
+    ) -> None:
+        """The mood's share of the posture (mm / deg) and breathing (factors)."""
+        self._tz.set_target(max(-5.0, min(5.0, z)))
+        self._tpitch.set_target(max(-5.0, min(5.0, pitch)))
+        self._tone_rate = max(0.5, min(2.0, breath_rate))
+        self._tone_depth = max(0.5, min(2.0, depth))
+
     def gesture(self, name: str, intensity: float = 1.0) -> bool:
         """Start a gesture on top of everything else. False for an unknown name."""
         spec = GESTURES.get(name)
@@ -242,6 +260,8 @@ class BodyController:
     def reset(self) -> None:
         """The body stands in the plain X again (after a clip): continue from there."""
         for sp in (self._yaw, self._pitch, self._pz, self._ppitch, self._proll, self._pyaw):
+            sp.value = sp.velocity = 0.0
+        for sp in (self._tz, self._tpitch):  # the mood stays; it eases back in from the X
             sp.value = sp.velocity = 0.0
         self._fade = 0.0
         self._gestures.clear()
@@ -271,10 +291,14 @@ class BodyController:
             self._pyaw.step(dt),
         )
         breath_gain = max(0.0, self._pbreath.step(dt))
+        tz, tpitch = self._tz.step(dt), self._tpitch.step(dt)
+        k = 1.0 - math.exp(-dt / 3.0)  # breathing changes rate over a few breaths, no jump
+        self._breath_rate += (self._tone_rate - self._breath_rate) * k
+        self._breath_depth += (self._tone_depth - self._breath_depth) * k
 
         self._fade = min(1.0, self._fade + dt / max(1e-3, s.fade_s))
-        self._breath_phase += 2 * math.pi * s.breaths_per_min / 60.0 * dt
-        amp = self._fade * breath_gain
+        self._breath_phase += 2 * math.pi * s.breaths_per_min * self._breath_rate / 60.0 * dt
+        amp = self._fade * breath_gain * self._breath_depth
         breath = amp * math.sin(self._breath_phase)
         lag = amp * math.sin(self._breath_phase - 0.6)  # the chest leads, the head follows
 
@@ -288,7 +312,11 @@ class BodyController:
         wob_yaw = s.wobble_yaw_deg * level * math.sin(2 * math.pi * 0.7 * self._t + 1.0)
 
         # nods while someone talks
-        if self.phase == "listening" and self._t >= self._next_nod:
+        if (
+            self.phase == "listening"
+            and self._t >= self._next_nod
+            and self._t - self._phase_t0 < s.nod_max_s
+        ):
             self.gesture("nod", 0.7 + 0.3 * self._rng.random())
             lo, hi = s.nod_every_s
             self._next_nod = self._t + self._rng.uniform(lo, hi)
@@ -312,9 +340,9 @@ class BodyController:
         pose = BodyPose6(
             x=gx,
             y=gy,
-            z=s.breath_mm * breath + pz + gz,
+            z=s.breath_mm * breath + pz + gz + tz,
             roll=proll + wob_roll + groll,
-            pitch=pitch + s.breath_pitch_deg * lag + ppitch + wob_pitch + gpitch,
+            pitch=pitch + s.breath_pitch_deg * lag + ppitch + wob_pitch + gpitch + tpitch,
             yaw=yaw + pyaw + wob_yaw + gyaw,
         )
         frame, angles = self._fit(pose)

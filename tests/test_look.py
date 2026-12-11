@@ -78,6 +78,15 @@ def test_messages_carry_image_question_and_names():
     assert "Never name anyone; you do not know" in anon
 
 
+def test_it_sees_with_its_own_eyes_not_a_photo_from_below():
+    """It answered "a person on a picture taken from below": its view, told from outside."""
+    system = build_messages(b"jpg", "was siehst du?", "nothing")[0]["content"]
+    assert "with your own eyes" in system
+    assert "Ich sehe" in system  # first person
+    assert '"from below"' in system and "Never talk about" in system
+    assert "snapshot" not in system  # the word that made it a photo
+
+
 def test_look_returns_description_and_uses_llm_model():
     client, cam = Client(), Cam()
     res = asyncio.run(looker(cam, client).look("was hält Jens?"))

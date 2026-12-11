@@ -161,6 +161,34 @@ def test_status_includes_ui_rows_and_page_renders_them():
     _run(cam, check, ui_state=lambda: ui)
 
 
+def test_status_includes_the_inner_state_and_the_page_draws_its_bars():
+    cam = FakeCamera()
+    drives = {"valence": 0.2, "arousal": 0.5, "energy": 0.8, "social": 0.3, "boredom": 0.1}
+
+    async def check(client, _server):
+        s = await (await client.get("/status.json")).json()
+        assert s["affect"] == drives
+        body = await (await client.get("/")).text()
+        for key, title in (
+            ("energy", "Energy"),
+            ("social", "Wants company"),
+            ("boredom", "Bored"),
+            ("happy", "Happy"),
+            ("arousal", "Lively"),
+        ):
+            assert f'["{key}", "{title}"]' in body  # the page builds a bar per drive
+        assert 'id="d-${k}"' in body
+
+    _run(cam, check, affect=lambda: drives)
+
+
+def test_status_without_an_inner_state_hides_the_bars():
+    async def check(client, _server):
+        assert (await (await client.get("/status.json")).json())["affect"] is None
+
+    _run(FakeCamera(), check)
+
+
 def test_stream_sends_new_frames_and_counts_clients():
     cam = FakeCamera()
     cam.push(1)

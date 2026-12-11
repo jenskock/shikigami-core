@@ -223,6 +223,9 @@ class OledExpression(Expression):
         self._speaking = active
         self._eyes.set_speaking(active)
 
+    def set_tired(self, amount: float) -> None:
+        self._eyes.set_tired(amount)
+
     async def look_at(self, x: float, y: float) -> None:
         """Eyes jump to the target at once; the body follows on its own springs."""
         self._eyes.look_at(x, y)

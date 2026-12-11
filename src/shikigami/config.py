@@ -225,6 +225,21 @@ class SoundsConfig(BaseModel):
     hm_min_gap_s: float = 60.0  # ...and at most this often
 
 
+class AffectConfig(BaseModel):
+    """Inner state (brain/affect.py): mood plus energy, need for company, boredom."""
+
+    enabled: bool = True
+    wake_hour: float = Field(default=7.0, ge=0.0, lt=24.0)  # energy ramps up from here
+    bed_hour: float = Field(default=22.5, ge=0.0, lt=24.0)  # ...and down towards here
+    resting_valence: float = Field(default=0.1, ge=-1.0, le=1.0)  # mood drifts back here
+    mood_tau_s: float = 600.0  # how long a mood lingers (time constant)
+    energy_tau_s: float = 1200.0
+    social_rise_tau_s: float = 3600.0  # alone: the need for company builds over an hour
+    social_fall_tau_s: float = 300.0  # with someone: it fades within minutes
+    boredom_tau_s: float = 1200.0
+    save_every_s: float = 60.0
+
+
 class MemoryConfig(BaseModel):
     path: str = "data/memory.sqlite3"
 
@@ -273,6 +288,7 @@ class Config(BaseModel):
     power: PowerConfig = Field(default_factory=PowerConfig)
     body: BodyConfig = Field(default_factory=BodyConfig)
     sounds: SoundsConfig = Field(default_factory=SoundsConfig)
+    affect: AffectConfig = Field(default_factory=AffectConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     personality: PersonalityRef = Field(default_factory=PersonalityRef)
     eyes: EyesConfigModel = Field(default_factory=EyesConfigModel)

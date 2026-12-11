@@ -82,6 +82,8 @@ class EyesEngine:
     _reaction: _Reaction | None = None
     _last_gaze: tuple[float, float] = (0.0, 0.0)
     _pop_s: float = 0.0
+    _tired_target: float = 0.0
+    _tired: float = 0.0
     frame: FrameState = field(default_factory=FrameState)
 
     def __post_init__(self) -> None:
@@ -164,6 +166,10 @@ class EyesEngine:
     def set_speaking(self, active: bool) -> None:
         self._speaking = active
 
+    def set_tired(self, amount: float) -> None:
+        """Heavy upper lids from the mood (0 awake .. 1), under whatever face is shown."""
+        self._tired_target = max(0.0, min(1.0, float(amount)))
+
     def update(self, dt: float) -> FrameState:
         self._t += dt
         now = time.monotonic()
@@ -210,6 +216,10 @@ class EyesEngine:
             left.scale *= 1.0 + kick
             right.scale *= 1.0 + kick
         self._apply_motion(left, right, motion, dt)
+        self._tired += (self._tired_target - self._tired) * (1.0 - math.exp(-dt / 4.0))
+        if self._tired > 0.01:
+            for eye in (left, right):
+                eye.top_lid_coverage = min(0.85, eye.top_lid_coverage + 0.35 * self._tired)
 
         self.frame = FrameState(
             left=left,

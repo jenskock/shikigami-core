@@ -73,6 +73,9 @@ class SimExpression(Expression):
     async def set_mood(self, mood: str) -> None:
         self._state.mood = mood
 
+    def set_tired(self, amount: float) -> None:
+        self._eyes.set_tired(amount)
+
     async def speak_visual(self, active: bool) -> None:
         self._speaking = active
         self._eyes.set_speaking(active)

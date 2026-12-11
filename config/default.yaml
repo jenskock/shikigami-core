@@ -223,6 +223,17 @@ sounds:
   hm_chance: 0.3 # ...then only sometimes...
   hm_min_gap_s: 60 # ...and at most once a minute
 
+# Inner state (V2 phase 3): mood (happy..down, calm..lively) plus energy (time of day,
+# battery), need for company (rises when alone) and boredom. Shows in posture, breathing,
+# eyelids and the LLM's mood line. Survives restarts.
+affect:
+  enabled: true
+  wake_hour: 7 # energy ramps up over 1.5 h from here...
+  bed_hour: 22.5 # ...and down over the 1.5 h before this
+  resting_valence: 0.1 # a moment's mood drifts back here (slightly content)
+  mood_tau_s: 600 # how long a mood lingers
+  social_rise_tau_s: 3600 # alone: the need for company builds over about an hour
+
 memory:
   path: "data/memory.sqlite3"
 

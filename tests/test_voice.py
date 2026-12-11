@@ -625,6 +625,7 @@ def test_voice_ui_status_tracks_thinking_speaking_idle():
         session.note_bot_stopped()
         # turn already idle; speaking frames are visual only
         assert session.idle
+        assert ui[-1] == {"status": "idle"}  # the body leaves its speaking posture
 
     asyncio.run(run())
 

@@ -588,8 +588,7 @@ class VoiceSession(ToolHooks):
 
     def note_bot_stopped(self) -> None:
         self._bot_speaking = False
-        if not self.idle:
-            self._ui(status="thinking")
+        self._ui(status="thinking" if not self.idle else "idle")
 
     def on_assistant_text(self, text: str) -> None:
         if text.strip():
@@ -825,6 +824,8 @@ class VoiceSession(ToolHooks):
                     await self._on_heard(text)
             else:
                 self._log.warning("user turn ended with no transcript")
+                if self.idle:  # a noise, not a turn: don't stay "listening" (the body nods)
+                    self._ui(status="idle")
 
         @pair.assistant().event_handler("on_assistant_turn_stopped")
         async def _on_assistant(_aggregator, message) -> None:

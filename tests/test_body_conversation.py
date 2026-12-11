@@ -166,3 +166,14 @@ def test_motion_gestures_only_while_the_body_moves_freely():
         assert not motion.gesture("nod")  # sitting: the body controller is off
     finally:
         motion.stop_body()
+
+
+def test_a_phase_stuck_on_listening_never_tics():
+    """A noise without a transcript left "listening" on: it nodded every few seconds."""
+    b = body()
+    nods = []
+    real = b.gesture
+    b.gesture = lambda name, intensity=1.0: (nods.append(name), real(name, intensity))[1]
+    b.set_phase("listening")
+    run(b, 120.0)
+    assert 1 <= len(nods) <= 8  # only in the first nod_max_s

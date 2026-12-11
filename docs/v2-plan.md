@@ -446,6 +446,43 @@ skipped line is logged with its reason (`no <moment> line: …`).
 
 **Phase 2 is done.**
 
+### Phase 3 status
+
+Built and tested in unit tests and the sim (`affect:` in `config/default.yaml`):
+
+- `brain/affect.py`: valence (-1..1) and arousal (0..1) plus three drives: **energy**
+  (time of day: ramps up over 1.5 h from `wake_hour`, down over the 1.5 h before
+  `bed_hour`; a battery under 30 % tires it), **social** (need for company: builds over
+  about an hour alone, fades within minutes when someone is there or talks to it) and
+  **boredom** (builds over ~20 min, anything new resets it).
+- Events: someone it knows arrives (glad, livelier, less lonely), a stranger
+  (livelier), a conversation turn, a pet, touch, "sei mal still" (a little down), and
+  the LLM's own faces, which pull the mood towards them (its feelings feed back).
+- The mood drifts back to a slightly content resting point (10 min time constant); long
+  loneliness lowers that resting point. Saved in the memory store every minute and on
+  stop; after a restart the time it was off is caught up (nobody was around).
+- It shows:
+  - **body** (`set_tone`, a slow layer): tired = lower, head down, slower and deeper
+    breathing; happy and lively = higher, head up, quicker breathing;
+  - **eyes** (`set_tired`): heavy upper lids under whatever face is shown;
+  - **LLM**: `memory.set_mood` fills the prompt's "Current mood" (until now always
+    "neutral"), e.g. "content, a bit tired, would like some company", with the rule to
+    let it colour the tone without announcing it. The dashboard shows the same line.
+- The app logs every change of the mood line (`mood: …`).
+- The web page (`webcam.enabled`, on the robot `http://<pi>:8080/`) shows the mood line
+  in its Mood row (before, on the robot, always "neutral") and bars for energy, wants
+  company, bored, happy and lively; `/status.json` has them under `affect`.
+
+Tested on the robot, 2026-12-11: the mood line follows the conversation ("calm" →
+"content" → "content, lively") and shows on the web page. Fixed along the way: a noise
+without a transcript left the phase on "listening", so it nodded every few seconds (now
+back to idle, and nods stop after 20 s of listening anyway); and `look` answered like
+someone describing a photo "taken from below" (the vision prompt now says the image is
+its own low view, told in the first person).
+
+**Phase 3 is done.** Still to watch on the robot: evening tiredness (from ~21:00) and
+"would like some company" after an hour alone; both are tuning, not new work.
+
 ## Risks
 
 - **Power.** Continuous motion adds steady current draw. Without H1, phase 0 may fail;

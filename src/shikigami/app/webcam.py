@@ -9,7 +9,8 @@ Routes:
   /stream.mjpg   multipart MJPEG (``?boxes=0`` hides detection boxes)
   /snapshot.jpg  one JPEG of the newest frame (``?boxes=0`` likewise)
   /status.json   frame/client counts, view description, battery and distance,
-                 plus the "ui" status rows (mood/face/motion/...) shown on the page
+                 plus the "ui" status rows (mood/face/motion/...) shown on the page and
+                 the inner state's drives ("affect": energy, company, boredom, 0..1)
   POST /sleep    put Kogane to bed (servos rest, then power off); needs the
                  ``X-Kogane: sleep`` header so a foreign page cannot trigger it
 """
@@ -39,10 +40,22 @@ PAGE = """<!doctype html>
 <title>Kogane camera</title>
 <style>
   :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
-  body { margin: 0; padding: 16px; display: grid; gap: 12px; justify-items: center; }
+  body { margin: 0; padding: 16px; display: grid; gap: 16px; justify-items: center;
+         grid-template-columns: minmax(0, 1fr); }
+  #main, #side { display: grid; gap: 12px; justify-items: center; align-content: start;
+                 width: 100%; min-width: 0; }
+  #main { grid-template-columns: minmax(0, 1fr); }
   img { max-width: 100%; height: auto; border-radius: 8px; background: #000; }
+  /* wide screens: camera left, as large as the window allows; details right */
+  @media (min-width: 900px) {
+    body { grid-template-columns: minmax(0, 1fr) 380px; align-items: start;
+           justify-items: stretch; max-width: 1800px; margin: 0 auto; }
+    img { max-height: calc(100vh - 80px); width: auto; }
+    #side { justify-items: stretch; position: sticky; top: 16px; }
+    #stats { justify-content: space-between; }
+  }
   #view { font-size: 15px; opacity: .8; min-height: 1.3em; }
-  #panel { display: grid; gap: 4px; width: min(420px, 100%); }
+  #panel { display: grid; gap: 4px; width: 100%; max-width: 420px; }
   #panel .row { display: flex; justify-content: space-between; gap: 16px;
                 padding: 4px 10px; border-radius: 6px; background: rgba(127, 127, 127, .14); }
   #panel .k { opacity: .6; }
@@ -50,12 +63,25 @@ PAGE = """<!doctype html>
   #stats { display: flex; gap: 24px; font-size: 15px; font-variant-numeric: tabular-nums; }
   #stats b { font-size: 20px; }
   .low { color: #d33; }
+  #drives { display: grid; gap: 4px; width: 100%; max-width: 420px; }
+  #drives .row { display: grid; grid-template-columns: 9em 1fr 3em; align-items: center; gap: 10px;
+                 padding: 4px 10px; border-radius: 6px; background: rgba(127, 127, 127, .14); }
+  #drives .k { opacity: .6; }
+  #drives .v { text-align: right; font-variant-numeric: tabular-nums; }
+  #drives .bar { height: 8px; border-radius: 4px; background: rgba(127, 127, 127, .25); }
+  #drives .bar i { display: block; height: 100%; border-radius: 4px; background: #4a9eff;
+                   transition: width .8s; }
   label { font-size: 14px; }
   #sleep { font: inherit; padding: 8px 18px; border-radius: 8px; border: 1px solid #d33;
            background: transparent; color: #d33; cursor: pointer; }
   #sleep:disabled { opacity: .5; cursor: default; }
 </style></head><body>
+<div id="main">
 <img id="cam" src="stream.mjpg" alt="camera stream">
+<div id="view"></div>
+<label><input type="checkbox" id="boxes" checked> detection boxes</label>
+</div>
+<div id="side">
 <div id="stats">
   <span>battery <b id="bat">–</b></span>
   <span>distance <b id="dist">–</b></span>
@@ -69,11 +95,16 @@ PAGE = """<!doctype html>
   <div class="row"><span class="k">Latency</span><span class="v" id="ui-latency">—</span></div>
   <div class="row"><span class="k">Mic</span><span class="v" id="ui-mic">—</span></div>
 </div>
-<div id="view"></div>
-<label><input type="checkbox" id="boxes" checked> detection boxes</label>
+<div id="drives" hidden></div>
 <button id="sleep" hidden>Shut down</button>
+</div>
 <script>
   const $ = id => document.getElementById(id);
+  const DRIVES = [["energy", "Energy"], ["social", "Wants company"], ["boredom", "Bored"],
+                  ["happy", "Happy"], ["arousal", "Lively"]];
+  for (const [k, title] of DRIVES)
+    $("drives").insertAdjacentHTML("beforeend", `<div class="row"><span class="k">${title}</span>`
+      + `<span class="bar"><i id="d-${k}"></i></span><span class="v" id="dv-${k}"></span></div>`);
   const cam = $("cam"), view = $("view");
   document.getElementById("boxes").onchange = e =>
     cam.src = "stream.mjpg" + (e.target.checked ? "" : "?boxes=0") + "#" + Date.now();
@@ -89,6 +120,16 @@ PAGE = """<!doctype html>
       $("bat").className = b != null && b <= 20 ? "low" : "";
       $("sleep").hidden = !s.can_sleep;
       $("dist").textContent = s.distance_cm == null ? "–" : `${Math.round(s.distance_cm)} cm`;
+      const a = s.affect;
+      $("drives").hidden = !a;
+      if (a) {
+        a.happy = (a.valence + 1) / 2;  // -1..1 -> 0..1
+        for (const [k] of DRIVES) {
+          const pct = Math.round(100 * Math.max(0, Math.min(1, a[k])));
+          $("d-" + k).style.width = pct + "%";
+          $("dv-" + k).textContent = pct + " %";
+        }
+      }
     } catch { view.textContent = "service unreachable"; }
   }
   $("sleep").onclick = async e => {
@@ -185,6 +226,7 @@ class CameraWebServer:
         detections: Callable[[], list[Detection] | None] = lambda: None,
         view: Callable[[], str] = lambda: "",
         ui_state: Callable[[], dict[str, str]] | None = None,
+        affect: Callable[[], dict[str, float] | None] | None = None,
         sensors: Callable[[], Awaitable[SensorReading]] | None = None,
         on_sleep: Callable[[], None] | None = None,
         log: logging.Logger | None = None,
@@ -194,6 +236,7 @@ class CameraWebServer:
         self._period = 1.0 / fps if fps > 0 else 0.0
         self._view = view
         self._ui_state = ui_state
+        self._affect = affect
         self._sensors = sensors
         self._on_sleep = on_sleep
         self._log = log or logging.getLogger("shikigami.webcam")
@@ -278,6 +321,7 @@ class CameraWebServer:
                 "clients": self._clients,
                 "in_view": self._view(),
                 "ui": self._ui_state() if self._ui_state is not None else {},
+                "affect": self._affect() if self._affect is not None else None,
                 "battery_v": reading.battery_v if reading is not None else None,
                 "battery_pct": reading.battery_pct if reading is not None else None,
                 "distance_cm": round(dist, 1) if dist is not None else None,

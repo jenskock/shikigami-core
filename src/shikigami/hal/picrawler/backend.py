@@ -86,6 +86,10 @@ class PicrawlerExpression(Expression):
         if self._inner is not None:
             await self._inner.look_at(x, y)
 
+    def set_tired(self, amount: float) -> None:
+        if self._inner is not None:
+            self._inner.set_tired(amount)
+
     async def stop(self) -> None:
         if self._inner is not None:
             await self._inner.stop()

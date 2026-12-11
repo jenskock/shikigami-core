@@ -305,6 +305,10 @@ class PicrawlerMotion(Motion):
             self._log.debug("[picrawler] conversation phase: %s", phase)
             self.body.set_phase(phase)
 
+    def set_tone(self, z: float, pitch: float, breath_rate: float, depth: float) -> None:
+        if self.body is not None:
+            self.body.set_tone(z, pitch, breath_rate, depth)
+
     def set_speech_level(self, level) -> None:
         if self.body is not None:
             self.body.speech_level = level

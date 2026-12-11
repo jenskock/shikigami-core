@@ -23,6 +23,7 @@ from ..brain.actions import (
     SleepAction,
     format_tool_call,
 )
+from ..brain.affect import Affect
 from ..brain.agent import Brain
 from ..brain.attention import AttentionPolicy
 from ..config import REPO_ROOT, Config
@@ -128,6 +129,9 @@ class App:
         self._vision_tools: tuple[str, ...] = ()
         self.attention: AttentionPolicy | None = None
         self.sounds: SoundReactions | None = None
+        self.affect: Affect | None = None
+        self._affect_task: asyncio.Task | None = None
+        self._mood_line = ""
         self._reflex_task: asyncio.Task | None = None
         self._turn_lock = asyncio.Lock()
         self._body_lock = asyncio.Lock()
@@ -198,6 +202,7 @@ class App:
             perception=self.perception,
         )
         self._reflex_task = asyncio.create_task(self._reflex.run())
+        self._start_affect()
         listening = self.voice.listening if self.voice is not None else False
         self.log.info(
             "app started (backend=%s, input=%s, voice=%s)",
@@ -209,6 +214,84 @@ class App:
             await self.brain.warmup()
         if self.voice is not None and self.cfg.voice.ready_chime and await self.voice.chime():
             self.log.info("ready chime played")
+
+    def _start_affect(self) -> None:
+        """The inner state: fed by events, shown in body, eyes and the LLM's mood line."""
+        if not self.cfg.affect.enabled:
+            return
+        affect = Affect(self.cfg.affect, self.memory)
+        affect.load()
+        self.affect = affect
+
+        async def arrived(event) -> None:
+            affect.on_arrived(str((event.payload or {}).get("name") or "unknown"))
+
+        async def left(event) -> None:
+            affect.on_left(str((event.payload or {}).get("name") or "unknown"))
+
+        async def pet(_event) -> None:
+            affect.on_pet()
+
+        async def touch(_event) -> None:
+            affect.on_touch()
+
+        async def heard(_event) -> None:
+            affect.on_turn()
+
+        self.bus.subscribe("person_arrived", arrived)
+        self.bus.subscribe("person_left", left)
+        self.bus.subscribe("object_appeared", pet)
+        self.bus.subscribe("touch", touch)
+        self.bus.subscribe("heard", heard)
+        self._affect_task = asyncio.create_task(self._affect_loop(), name="affect")
+
+    async def _affect_loop(self) -> None:
+        affect = self.affect
+        assert affect is not None
+        motion, face = self.hal.motion, self.hal.expression
+        set_tone = getattr(motion, "set_tone", None)
+        set_tired = getattr(face, "set_tired", None)
+        last = last_save = time.monotonic()
+        while True:
+            await asyncio.sleep(1.0)
+            now = time.monotonic()
+            try:
+                reading = await self.hal.sensors.read()
+                affect.battery_pct = reading.battery_pct
+                affect.tick(now - last)
+                tone = affect.body_tone()
+                if set_tone is not None:
+                    set_tone(tone.z, tone.pitch, tone.breath_rate, tone.breath_depth)
+                if set_tired is not None:
+                    set_tired(affect.eye_tired())
+                line = affect.describe()
+                if line != self._mood_line:
+                    self._mood_line = line
+                    self.memory.set_mood(line)  # the LLM's "Current mood"
+                    self._set_sim_state(mood=line)  # web page and dashboard
+                    await face.set_mood(line)
+                    self.log.info("mood: %s", line)
+                if now - last_save >= self.cfg.affect.save_every_s:
+                    affect.save()
+                    last_save = now
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.log.exception("affect tick failed")
+            last = now
+
+    def _affect_status(self) -> dict[str, float] | None:
+        """The inner state's numbers for the web page (None = no inner state)."""
+        if self.affect is None:
+            return None
+        s = self.affect.s
+        return {
+            "valence": round(s.valence, 3),
+            "arousal": round(s.arousal, 3),
+            "energy": round(s.energy, 3),
+            "social": round(s.social, 3),
+            "boredom": round(s.boredom, 3),
+        }
 
     def _on_phase(self, phase: str) -> None:
         """Conversation phase from the voice session: the body's posture, the "hm?"."""
@@ -278,6 +361,7 @@ class App:
             detections=detections,
             view=lambda: self._state_dict()["in_view"],
             ui_state=self._ui_status,
+            affect=self._affect_status,
             sensors=self.hal.sensors.read,
             on_sleep=lambda: self._start_sleep(check_words=False),
             log=logging.getLogger("shikigami.webcam"),
@@ -416,6 +500,12 @@ class App:
         return None
 
     async def stop(self) -> None:
+        if self._affect_task is not None:
+            self._affect_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._affect_task
+        if self.affect is not None:
+            self.affect.save()
         if self.voice is not None:
             await self.voice.stop()
         if self._reflex:
@@ -531,6 +621,8 @@ class App:
             with tracker.stage("exec:emote"):
                 await self.hal.expression.emote(action.name)
             self._start_gesture(action.name)
+            if self.affect is not None:
+                self.affect.on_emote(action.name)
         elif isinstance(action, RememberAction):
             with tracker.stage("exec:remember"):
                 person = self._memory_person(action.person)
@@ -544,6 +636,8 @@ class App:
         elif isinstance(action, QuietAction):
             if self.attention is not None:
                 self.attention.set_quiet(action.minutes)
+            if self.affect is not None and action.minutes != 0:
+                self.affect.on_told_quiet()
         elif isinstance(action, SleepAction):
             self._start_sleep()
         else:

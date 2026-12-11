@@ -86,6 +86,10 @@ class Motion(abc.ABC):
         posture. Default: no-op (bodies without a continuous controller)."""
         return
 
+    def set_tone(self, z: float, pitch: float, breath_rate: float, depth: float) -> None:
+        """The mood's share of posture (mm, deg) and breathing (factors). Default: no-op."""
+        return
+
     def set_speech_level(self, level: Callable[[], float] | None) -> None:
         """Source of the robot's own voice loudness (0..1) for speech motion. Default: no-op."""
         return
@@ -174,6 +178,10 @@ class Expression(abc.ABC):
     async def look_at(self, x: float, y: float) -> None:
         """Point the eyes at image position (x right, y up, -1..1). Default: no-op."""
         return None
+
+    def set_tired(self, amount: float) -> None:
+        """Heavy eyelids from the mood, under any face (0 awake .. 1). Default: no-op."""
+        return
 
     @abc.abstractmethod
     async def stop(self) -> None: ...

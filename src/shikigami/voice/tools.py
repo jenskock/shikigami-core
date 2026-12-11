@@ -30,8 +30,8 @@ VISION_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "look",
         "description": (
-            "Take a picture with your camera and get a short description of what is "
-            "really there. Call it whenever you are asked what you see, how someone "
+            "Look with your own eyes (your camera) and get a short description of what "
+            "is really there. Call it whenever you are asked what you see, how someone "
             "looks, what they hold or wear, or what is in the room. Say something tiny "
             'first ("Ich schau mal!"), then retell only what the result says. '
             "Takes one or two seconds."
