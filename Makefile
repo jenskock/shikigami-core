@@ -1,4 +1,4 @@
-.PHONY: sync run-sim test lint fmt deploy deploy-run setup-pi calibrate calibrate-check servo-check setup-piper setup-whisper setup-vision enroll-face
+.PHONY: sync run-sim test lint fmt deploy deploy-run setup-pi calibrate calibrate-check servo-check body-spike setup-piper setup-whisper setup-vision enroll-face
 
 UV ?= uv
 
@@ -44,6 +44,14 @@ servo-check: ## move servos to 0° one at a time (robot on a box) to find mis-mo
 	  ssh "$$H" "mkdir -p $(CAL_DIR) && cat > $(CAL_DIR)/servo_zero_check.py" < scripts/servo_zero_check.py && \
 	  ssh -tt -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$$H" \
 	    "~/shikigami-core/.venv/bin/python -u $(CAL_DIR)/servo_zero_check.py" < /dev/tty'
+
+SPIKE_ARGS ?=
+body-spike: ## V2 phase 0: continuous body motion, servo write rate + power (run `make deploy` first; stops the service)
+	@bash -c 'set -a; [[ -f .env ]] && source .env; set +a; H="$${DEPLOY_HOST:-pi@raspberrypi.local}"; \
+	  D="$${DEPLOY_REMOTE_DIR:-/home/pi/shikigami-core}"; \
+	  ssh "$$H" "systemctl --user stop shikigami.service 2>/dev/null || true" && \
+	  ssh -tt -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$$H" \
+	    "cd $$D && .venv/bin/python -u scripts/body_spike.py $(SPIKE_ARGS)" < /dev/tty'
 
 setup-piper: ## install piper-tts + German voice, start the TTS server (on jesktop or locally)
 	bash scripts/setup-piper.sh

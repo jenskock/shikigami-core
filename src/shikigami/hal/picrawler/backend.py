@@ -15,7 +15,7 @@ from shikigami.expression.eyes.state import EyesConfig
 
 from ..cameras import make_camera
 from ..errors import BackendUnavailable
-from ..interfaces import HAL, Camera, Expression, Motion, SensorReading, Sensors
+from ..interfaces import HAL, Camera, Expression, SensorReading, Sensors
 from ..sim.audio import SimAudio
 from ..sim.dashboard import SimDashboard
 from ..sim.expression import SimExpression
@@ -23,6 +23,8 @@ from ..sim.sensors import SimSensors
 from ..sim.state import SimState
 from . import gaits
 from .battery import BatteryMonitor, robot_hat_volts
+from .body import BodySettings
+from .i2c_bus import BusArbiter
 from .motion import PicrawlerMotion
 from .oled import OledExpression, Sh1106, open_i2c
 from .power import PowerGuard, pi_undervoltage
@@ -44,6 +46,8 @@ INSTALL_HINT = (
     "(neither is on PyPI in a compatible combo; picrawler needs robot_hat's Robot class "
     "and utils.reset_mcu, which only the robot-hat v2.0 branch has)"
 )
+
+ROBOT_HAT_BUS = 1  # robot_hat's I2C bus (servos, ADC)
 
 # BCM pins; adjust for your wiring
 DEFAULT_PINS = SoftPicrawler.PIN_LIST
@@ -77,6 +81,10 @@ class PicrawlerExpression(Expression):
     async def speak_visual(self, active: bool) -> None:
         if self._inner is not None:
             await self._inner.speak_visual(active)
+
+    async def look_at(self, x: float, y: float) -> None:
+        if self._inner is not None:
+            await self._inner.look_at(x, y)
 
     async def stop(self) -> None:
         if self._inner is not None:
@@ -112,13 +120,36 @@ class PicrawlerSensors(Sensors):
         return reading
 
 
-def _make_battery(log: logging.Logger) -> BatteryMonitor | None:  # pragma: no cover - Pi
+def body_settings(cfg, *, camera_on_body: bool) -> BodySettings | None:
+    """The ``body:`` config as controller settings; None = off (V1 behaviour)."""
+    b = cfg.body
+    if not b.enabled:
+        return None
+    return BodySettings(
+        hz=b.hz,
+        breath_mm=b.breath_mm,
+        breaths_per_min=b.breaths_per_min,
+        gaze_yaw_deg=b.gaze_yaw_deg,
+        gaze_pitch_deg=b.gaze_pitch_deg,
+        camera_on_body=camera_on_body,
+        camera_hfov_deg=b.camera_hfov_deg,
+        camera_vfov_deg=b.camera_vfov_deg,
+        gain=b.gain,
+        hold_s=b.hold_s,
+        omega=b.omega,
+    )
+
+
+def _make_battery(  # pragma: no cover - Pi
+    log: logging.Logger, bus: BusArbiter
+) -> BatteryMonitor | None:
     try:
         read_volts = robot_hat_volts()
     except Exception as exc:
         log.warning("battery reading off: %s", exc)
         return None
-    return BatteryMonitor(read_volts, log=logging.getLogger("shikigami.battery"))
+    # two transactions: nothing may come in between (garbage volts otherwise)
+    return BatteryMonitor(bus.urgent_fn(read_volts), log=logging.getLogger("shikigami.battery"))
 
 
 def _make_power_guard(
@@ -155,7 +186,7 @@ def _make_ultrasonic(cfg, log: logging.Logger) -> UltrasonicReader | None:  # pr
     )
 
 
-def _make_oled(cfg, log: logging.Logger) -> Expression | None:  # pragma: no cover - Pi
+def _make_oled(cfg, log: logging.Logger, bus: BusArbiter) -> Expression | None:  # pragma: no cover
     ocfg = cfg.oled
     if not ocfg.enabled:
         return None
@@ -164,6 +195,8 @@ def _make_oled(cfg, log: logging.Logger) -> Expression | None:  # pragma: no cov
     except OSError as exc:
         log.warning("oled off (i2c-%s @ 0x%02x): %s", ocfg.bus, ocfg.address, exc)
         return None
+    if ocfg.bus == ROBOT_HAT_BUS:
+        write = bus.idle_fn(write)  # shares the bus with the servos: fill the gaps only
     eyes_cfg = EyesConfig.from_mapping(cfg.eyes.model_dump()).apply_personality()
     log.info("oled: SH1106 on i2c-%s @ 0x%02x", ocfg.bus, ocfg.address)
     return OledExpression(
@@ -182,6 +215,7 @@ class PicrawlerHAL(HAL):
     _stand_on_start = False
     _sensor_readers: list[UltrasonicReader | BatteryMonitor | PowerGuard] = []
     power: PowerGuard | None = None
+    _body_motion: PicrawlerMotion | None = None  # runs the body thread (V2 body controller)
 
     def __init__(self, cfg) -> None:
         log = logging.getLogger("shikigami.picrawler")
@@ -207,9 +241,15 @@ class PicrawlerHAL(HAL):
             expression: Expression = SimExpression(
                 cfg.sim.window, self.state, dashboard, log, eyes_cfg=eyes_cfg
             )
-            motion: Motion = PicrawlerMotion(
-                crawler, log, state=self.state, rest_height_mm=cfg.power.rest_height_mm
+            # the Mac webcam does not turn with the soft body
+            motion = PicrawlerMotion(
+                crawler,
+                log,
+                state=self.state,
+                rest_height_mm=cfg.power.rest_height_mm,
+                body=body_settings(cfg, camera_on_body=False),
             )
+            self._body_motion = motion
             crawler.get_playback_speed = lambda: float(self.state.playback_speed)
             crawler.realtime = False
             crawler.do_step(gaits.x_frame(), 80)
@@ -231,10 +271,13 @@ class PicrawlerHAL(HAL):
         except Exception as exc:  # pragma: no cover - Pi hardware
             raise BackendUnavailable(f"{INSTALL_HINT} ({exc})") from exc
 
+        # one owner for bus 1: servo frames and battery reads whole, the OLED in the gaps
+        bus = BusArbiter()
+        bus.guard_crawler(crawler)
         self.state = None
         self.dashboard = None
         sensors = PicrawlerSensors(
-            ultrasonic=_make_ultrasonic(cfg, log), battery=_make_battery(log)
+            ultrasonic=_make_ultrasonic(cfg, log), battery=_make_battery(log, bus)
         )
         self.power = _make_power_guard(cfg, sensors.battery, log)
         motion = PicrawlerMotion(
@@ -243,14 +286,16 @@ class PicrawlerHAL(HAL):
             state=None,
             rest_height_mm=cfg.power.rest_height_mm,
             power=self.power,
+            body=body_settings(cfg, camera_on_body=True),
         )
+        self._body_motion = motion
         super().__init__(
             backend="picrawler",
             motion=motion,
             camera=make_camera(cfg, on_robot=True, log=log),
             audio=SimAudio.from_sim_config(cfg.sim, log=log),
             sensors=sensors,
-            expression=PicrawlerExpression(log, inner=_make_oled(cfg, log)),
+            expression=PicrawlerExpression(log, inner=_make_oled(cfg, log, bus)),
         )
         self._sensor_readers = [
             r for r in (sensors.ultrasonic, sensors.battery, self.power) if r is not None
@@ -263,14 +308,17 @@ class PicrawlerHAL(HAL):
         await super().start()
         for reader in self._sensor_readers:
             reader.start()
-        if not self._stand_on_start:
-            return
-        try:
-            await self.motion.stand()
-        except Exception as exc:  # pragma: no cover - Pi hardware
-            self._log.warning("could not stand up after start: %s", exc)
+        if self._stand_on_start:
+            try:
+                await self.motion.stand()
+            except Exception as exc:  # pragma: no cover - Pi hardware
+                self._log.warning("could not stand up after start: %s", exc)
+        if self._body_motion is not None:
+            self._body_motion.start_body()  # after standing: the body moves only from the X
 
     async def stop(self) -> None:
+        if self._body_motion is not None:
+            self._body_motion.stop_body()
         for reader in self._sensor_readers:
             await asyncio.to_thread(reader.stop)
         await super().stop()

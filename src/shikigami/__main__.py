@@ -107,6 +107,9 @@ def main(argv: list[str] | None = None) -> int:
     _match_loguru_level(cfg.log_level)
     log = logging.getLogger("shikigami")
     log.info("backend=%s llm=%s@%s", resolve_backend(cfg.backend), cfg.llm.model, cfg.llm.base_url)
+    # Every I2C write (servo, OLED, battery) drops the GIL and has to get it back from
+    # busy threads; at Python's default 5 ms a 12-servo frame took 37 ms on the Pi.
+    sys.setswitchinterval(cfg.gil_switch_ms / 1000.0)
 
     app = build_app(cfg, log)
 

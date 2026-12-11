@@ -37,11 +37,14 @@ def _make():
     async def emote(name):
         calls["emote"].append(name)
 
+    async def eyes(x, y):
+        calls.setdefault("eyes", []).append((x, y))
+
     perception = FakePerception()
     tracker = FaceTracker(
         perception,
         SimpleNamespace(look_at=look_at),
-        SimpleNamespace(emote=emote),
+        SimpleNamespace(emote=emote, look_at=eyes),
         publish,
         PerceptionConfig(track_faces=True, face_cooldown_s=0.0),
     )
@@ -63,6 +66,7 @@ def test_face_seen_drives_look_at_and_event():
         "events"
     ]
     assert calls["emote"] == ["curious"]
+    assert calls["eyes"] == calls["look"]  # the eyes get the same target as the body
 
 
 def test_same_result_is_not_reprocessed():

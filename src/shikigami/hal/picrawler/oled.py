@@ -15,6 +15,7 @@ import contextlib
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable
 
 import numpy as np
@@ -29,6 +30,8 @@ WIDTH, HEIGHT = 128, 64
 PAGES = HEIGHT // 8
 _I2C_SLAVE = 0x0703
 _COLUMN_OFFSET = 2  # SH1106 RAM is 132 wide; the 128 visible columns start at 2
+STATS_S = 60.0  # how often the writer logs its frame rate
+GAZE_HOLD_S = 2.5  # no look_at this long: the eyes look straight ahead again (as body.hold_s)
 
 
 def pack_pages(img: np.ndarray, threshold: int) -> np.ndarray:
@@ -139,6 +142,8 @@ class OledExpression(Expression):
         self._running = False
         self._thread: threading.Thread | None = None
         self._failed = False
+        self._gaze_t = 0.0
+        self._gazing = False
 
     @property
     def current_emotion(self) -> str:
@@ -157,6 +162,9 @@ class OledExpression(Expression):
         return pack_pages(rgb, self._threshold)
 
     async def update(self, dt_s: float) -> None:
+        if self._gazing and time.monotonic() - self._gaze_t > GAZE_HOLD_S:
+            self._eyes.look_at(0.0, 0.0)  # nothing tracked any more: look ahead again
+            self._gazing = False
         self._eyes.set_speaking(self._speaking)
         self._eyes.update(dt_s)
         if not self._running or self._failed:
@@ -169,15 +177,19 @@ class OledExpression(Expression):
             self._latest = pages
             self._cv.notify()
 
-    def _send(self, pages: np.ndarray) -> None:
+    def _send(self, pages: np.ndarray) -> int:
+        """Changed pages to the display; how many went out."""
         try:
-            self._display.show(pages)
+            return self._display.show(pages)
         except OSError as exc:
             # Loose jumper or bus glitch: say it once, keep the robot running.
             self._failed = True
             self._log.warning("oled: i2c write failed, eyes off: %s", exc)
+            return 0
 
     def _writer(self) -> None:
+        t0 = time.monotonic()
+        frames = sent = 0
         while True:
             with self._cv:
                 while self._running and self._latest is None:
@@ -185,7 +197,14 @@ class OledExpression(Expression):
                 if not self._running:
                     return
                 pages, self._latest = self._latest, None
-            self._send(pages)
+            sent += self._send(pages)
+            frames += 1
+            now = time.monotonic()
+            if now - t0 >= STATS_S:
+                self._log.info(
+                    "oled: %.1f frames/s, %.1f pages/s sent", frames / (now - t0), sent / (now - t0)
+                )
+                t0, frames, sent = now, 0, 0
 
     async def emote(self, name: str) -> None:
         key = name.lower().strip()
@@ -203,6 +222,12 @@ class OledExpression(Expression):
     async def speak_visual(self, active: bool) -> None:
         self._speaking = active
         self._eyes.set_speaking(active)
+
+    async def look_at(self, x: float, y: float) -> None:
+        """Eyes jump to the target at once; the body follows on its own springs."""
+        self._eyes.look_at(x, y)
+        self._gaze_t = time.monotonic()
+        self._gazing = True
 
     async def stop(self) -> None:
         with self._cv:

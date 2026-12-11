@@ -118,7 +118,7 @@ def _tracker(res):
     tr = FaceTracker(
         SimpleNamespace(latest=lambda: res),
         SimpleNamespace(look_at=look_at),
-        SimpleNamespace(emote=noop),
+        SimpleNamespace(emote=noop, look_at=noop),
         noop,
         PerceptionConfig(track_faces=True, face_cooldown_s=0.0),
     )

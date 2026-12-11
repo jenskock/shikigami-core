@@ -187,6 +187,11 @@ class FakeAudioTransport(BaseTransport):
             self._output = _FakeOutput(self._params, self.played)
         return self._output
 
+    async def play_pcm(self, pcm: bytes) -> bool:
+        if pcm:
+            self.played.append(bytes(pcm))
+        return True
+
 
 def _require_sounddevice():
     """Import sounddevice on first use. PortAudio is absent on some machines."""
@@ -382,6 +387,15 @@ class _SoundOutput(BaseOutputTransport):
             self._executor, self._playout.put, frame.audio
         )
 
+    async def play_pcm(self, pcm: bytes) -> bool:
+        """Sound that is not speech (a chime), through the same queue as speech, so the
+        echo guard hears it too. Mono int16 at the output rate."""
+        if self._stream is None or self._playout is None or not pcm:
+            return False
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, self._playout.put, pcm
+        )
+
 
 class SounddeviceTransport(BaseTransport):
     """Mic and speaker via sounddevice, with mute, a level callback, and the echo guard.
@@ -457,3 +471,8 @@ class SounddeviceTransport(BaseTransport):
                 volume=self._speaker_volume,
             )
         return self._output
+
+    async def play_pcm(self, pcm: bytes) -> bool:
+        if self._output is None:
+            return False
+        return await self._output.play_pcm(pcm)

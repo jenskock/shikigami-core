@@ -700,6 +700,10 @@ class SoftPicrawler:
                 self._commit(pose, tips)
             time.sleep(step_dt)
 
+    def servo_write_all(self, angles: list[float]) -> None:
+        """All 12 servos at once, no interpolation (``robot_hat.Robot.servo_write_all``)."""
+        self.servo_positions = [float(a) for a in angles]
+
     def current_step_all_leg_angle(self) -> list[float]:
         return list(self.servo_positions)
 

@@ -1,6 +1,9 @@
 """HAL Motion adapter for Picrawler / SoftPicrawler.
 
-Crawler calls run one at a time behind a lock, in a worker thread.
+Crawler calls ("clips": walk, turn, gestures, poses) run one at a time behind a lock,
+in a worker thread. With a ``BodyController`` a body thread moves the body between
+clips (breathing, gaze) while the robot stands in the X; a clip takes the servos over
+and the body continues from the X once it ends.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ from typing import Any, Protocol
 from ..interfaces import Motion
 from ..sim.state import SimState
 from . import gaits
+from .body import BodyController, BodySettings
 from .kinematics import (
     BodyPose,
     Leveler,
@@ -36,6 +40,7 @@ class _CrawlerLike(Protocol):
     max_dps: float
 
     def do_step(self, _step: str | list, speed: int = 50, israise: bool = False) -> None: ...
+    def servo_write_all(self, angles: list[float]) -> None: ...
     def current_step_all_leg_angle(self) -> list[float]: ...
     def current_step_all_leg_value(self) -> list[list[float]]: ...
     def coord2polar(self, coord: list[float]) -> list[float]: ...
@@ -70,6 +75,49 @@ _STAND_NEAR_DEG = 30.0  # summed joint error below which the robot already stand
 _FOLLOW_ENTER = 0.4
 _FOLLOW_DWELL_S = 1.2
 _FOLLOW_RELEASE_S = 2.0
+
+
+_BODY_STATS_S = 60.0  # how often the body thread logs its rate and write time
+
+
+class _BodyStats:
+    """Body thread numbers for the log: are we keeping the rate, how long do writes take."""
+
+    def __init__(self, now: float) -> None:
+        self.reset(now)
+
+    def reset(self, now: float) -> None:
+        self.t0 = now
+        self.ticks = 0  # ticks the body was live
+        self.late = 0  # ticks that fell more than one period behind
+        self.write_ms: list[float] = []
+        self.wake_ms: list[float] = []  # how late the thread woke up: CPU / GIL contention
+
+    def maybe_log(self, now: float, log: logging.Logger) -> None:
+        span = now - self.t0
+        if span < _BODY_STATS_S:
+            return
+        if self.ticks:
+            w = sorted(self.write_ms)
+            k = sorted(self.wake_ms)
+            log.info(
+                "[picrawler] body: %.1f Hz live, %d writes (%.0f %% skipped by the deadband),"
+                " write p95 %.1f ms, max %.1f ms, %d late ticks, woke late p95 %.1f ms max %.1f",
+                self.ticks / span,
+                len(w),
+                100.0 * (1 - len(w) / self.ticks),
+                _p95(w),
+                w[-1] if w else 0.0,
+                self.late,
+                _p95(k),
+                k[-1] if k else 0.0,
+            )
+        self.reset(now)
+
+
+def _p95(sorted_values: list[float]) -> float:
+    s = sorted_values
+    return s[min(len(s) - 1, int(0.95 * len(s)))] if s else 0.0
 
 
 def cycle_secs(gait: str, speed: float) -> float:
@@ -111,6 +159,7 @@ class PicrawlerMotion(Motion):
         state: SimState | None = None,
         rest_height_mm: float = _REST_HEIGHT_MM,
         power: PowerGuard | None = None,
+        body: BodySettings | None = None,
     ) -> None:
         self._c = crawler
         self._rest_z = -float(rest_height_mm)
@@ -131,6 +180,13 @@ class PicrawlerMotion(Motion):
         self._pending_since = 0.0
         self._last_offcentre = 0.0
         self._follow_task: asyncio.Task | None = None
+        # Body thread: one owner of the servos at a time (body tick or clip).
+        self.body = BodyController(body, self._solve) if body is not None else None
+        self._servo_lock = threading.Lock()
+        self._clip = False  # a clip owns the servos
+        self._body_live = False  # standing in the plain X: the body may move
+        self._body_stop = threading.Event()
+        self._body_thread: threading.Thread | None = None
 
     @property
     def moving(self) -> bool:
@@ -194,12 +250,18 @@ class PicrawlerMotion(Motion):
             self._abort.clear()
             self._heading = heading
             self._moving = True
+            self._clip = True  # the body thread lets go before its next tick
             prev_cb = getattr(self._c, "on_pose", None)
             soft = isinstance(self._c, SoftPicrawler)
             if soft:
                 self._c.on_pose = lambda: self._publish(label)  # type: ignore[union-attr]
+
+            def owned() -> None:
+                with self._servo_lock:  # waits for a body tick in progress (a few ms)
+                    fn(*args, **kwargs)
+
             try:
-                await asyncio.to_thread(fn, *args, **kwargs)
+                await asyncio.to_thread(owned)
                 self._publish(label)
             finally:
                 if soft:
@@ -208,6 +270,96 @@ class PicrawlerMotion(Motion):
                 self._heading = None
                 if not label.startswith("look"):
                     self._follow_side = None
+                self._after_clip()
+                self._clip = False
+
+    # ------------------------------------------------------------ body thread
+
+    def _solve(self, frame: gaits.Frame) -> tuple[list[float], bool]:
+        angles: list[float] = []
+        clamped = False
+        for coord in frame:
+            alpha, beta, gamma = self._c.coord2polar(list(coord))
+            limited, joint = self._c.limit_angle([beta, alpha, gamma])
+            clamped = clamped or limited
+            angles.extend(joint)
+        return angles, clamped
+
+    def _at_x(self) -> bool:
+        current = self._c.current_step_all_leg_value()
+        target = gaits.x_frame()
+        return len(current) == 4 and all(
+            math.dist(a, b) < 0.5 for a, b in zip(current, target, strict=True)
+        )
+
+    def _after_clip(self) -> None:
+        """A clip ended: the body moves again only from the plain X (not sat, lying, looking)."""
+        if self.body is None:
+            return
+        self._body_live = not self._resting and self._at_x()
+        if self._body_live:
+            self.body.reset()
+
+    def start_body(self) -> None:
+        """Start the body thread (no-op without a BodyController)."""
+        if self.body is None or self._body_thread is not None:
+            return
+        self._body_live = not self._resting and self._at_x()
+        self.body.reset()
+        self._body_stop.clear()
+        self._body_thread = threading.Thread(target=self._body_loop, name="body", daemon=True)
+        self._body_thread.start()
+        self._log.info("[picrawler] body controller on @ %.0f Hz", self.body.s.hz)
+
+    def stop_body(self) -> None:
+        self._body_stop.set()
+        t, self._body_thread = self._body_thread, None
+        if t is not None:
+            t.join(1.0)
+
+    def _body_loop(self) -> None:
+        assert self.body is not None
+        dt = 1.0 / max(1.0, self.body.s.hz)
+        last = nxt = time.monotonic()
+        stats = _BodyStats(time.monotonic())
+        while not self._body_stop.wait(max(0.0, nxt - time.monotonic())):
+            now = time.monotonic()
+            stats.wake_ms.append(max(0.0, now - nxt) * 1000)
+            nxt += dt
+            if now - nxt > dt:  # fell behind (a slow write): don't catch up in a burst
+                nxt = now + dt
+                stats.late += 1
+            step, last = now - last, now
+            stats.maybe_log(now, self._log)
+            if not self._body_live or self._clip or self._resting:
+                continue
+            if self._power is not None and self._power.tripped():
+                continue
+            if not self._servo_lock.acquire(blocking=False):
+                continue
+            try:
+                if self._clip or not self._body_live:
+                    continue
+                stats.ticks += 1
+                out = self.body.step(step)
+                if out is not None:
+                    t0 = time.perf_counter()
+                    self._write(*out)
+                    stats.write_ms.append((time.perf_counter() - t0) * 1000)
+            except Exception:
+                self._log.exception("[picrawler] body tick failed; body controller paused")
+                self._body_live = False
+            finally:
+                self._servo_lock.release()
+
+    def _write(self, frame: gaits.Frame, angles: list[float]) -> None:
+        """All 12 servos at once (no interpolation): the body controller's springs smooth it."""
+        self._c.servo_write_all(angles)
+        # keep the library's idea of the pose right: the next clip starts from here
+        self._c.servo_positions = list(angles)
+        self._c.current_coord = [list(c) for c in frame]
+        self._c.coord_temp = [list(c) for c in frame]
+        self._publish()
 
     async def walk(
         self, direction: str = "forward", speed: float = 1.0, duration_s: float | None = None
@@ -413,6 +565,9 @@ class PicrawlerMotion(Motion):
         if self._state is not None:
             self._state.gaze_x = x
             self._state.gaze_y = y
+        if self.body is not None:
+            self.body.look(x, y)  # the body follows on its springs, no held look pose
+            return
         now = time.monotonic()
         side = "right" if x > _FOLLOW_ENTER else "left" if x < -_FOLLOW_ENTER else None
         if side is None:

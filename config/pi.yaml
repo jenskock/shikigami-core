@@ -18,5 +18,8 @@ webcam:
   enabled: true
   host: "" # all interfaces, IPv4 + IPv6 — the FritzBox name resolves to both (no login)
 
+body:
+  enabled: true # V2 body controller (phase 1, part 4 test). false = V1 behaviour
+
 power:
   allow_shutdown: true # sleep intent powers the Pi off (sudoers rule from setup-pi.sh)

@@ -780,3 +780,34 @@ def test_turn_gate_runs_queued_contexts_once():
         assert pushed == [frames[-1]]
 
     asyncio.run(run())
+
+
+def test_ready_chime_plays_through_the_speech_queue(tmp_path):
+    transport = FakeAudioTransport(output_rate=24000)
+    session, memory = _voice_session(tmp_path, transport, _BytesTTS(b""), [])
+
+    async def run() -> bool:
+        await session.start()
+        try:
+            return await session.chime()
+        finally:
+            await session.stop()
+
+    assert asyncio.run(run())
+    pcm = b"".join(transport.played)
+    assert len(pcm) == int(24000 * 0.75) * 2  # 0.75 s of int16 at the output rate
+    memory.close()
+
+
+def test_ready_chime_is_a_soft_two_note_bell():
+    import numpy as np
+
+    from shikigami.voice.chime import ready_chime
+
+    rate = 16000
+    s = np.frombuffer(ready_chime(rate, volume=0.35), dtype=np.int16).astype(float)
+    assert abs(s).max() == pytest.approx(0.35 * 32767, rel=0.01)  # not full scale
+    assert abs(s[0]) < 50  # soft attack: no click
+    assert abs(s[-200:]).max() < 0.05 * abs(s).max()  # faded out at the end
+    second = int(0.13 * rate)
+    assert abs(s[second - 40 : second]).max() < abs(s[second + 200 : second + 600]).max()

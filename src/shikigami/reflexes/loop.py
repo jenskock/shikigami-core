@@ -13,6 +13,7 @@ from ..perception.pipeline import Perception
 from ..perception.tracker import FaceTracker
 
 REACT_COOLDOWN_S = 2.0  # min time between touch/sound reactions, keeps the log readable
+STATS_S = 60.0  # how often the loop logs its real rate (it renders the eyes)
 
 
 class ReflexLoop:
@@ -39,9 +40,23 @@ class ReflexLoop:
         self._running = True
         dt = 1.0 / max(1.0, self._cfg.hz)
         self._log.info("reflex loop started @ %.0f Hz", self._cfg.hz)
+        stats_t0 = time.monotonic()
+        ticks = 0
+        work_ms: list[float] = []
         while self._running:
+            now = time.monotonic()
+            if now - stats_t0 >= STATS_S and ticks:
+                work_ms.sort()
+                self._log.info(
+                    "reflex: %.1f Hz (target %.0f), tick work p95 %.1f ms, max %.1f ms",
+                    ticks / (now - stats_t0),
+                    self._cfg.hz,
+                    work_ms[min(len(work_ms) - 1, int(0.95 * len(work_ms)))],
+                    work_ms[-1],
+                )
+                stats_t0, ticks, work_ms = now, 0, []
+            ticks += 1
             try:
-                now = time.monotonic()
                 reading = await self._hal.sensors.read()
                 if (
                     reading.distance_cm is not None
@@ -87,6 +102,7 @@ class ReflexLoop:
                 raise
             except Exception:
                 self._log.exception("reflex tick failed")
+            work_ms.append((time.monotonic() - now) * 1000)
             await asyncio.sleep(dt)
 
     def stop(self) -> None:

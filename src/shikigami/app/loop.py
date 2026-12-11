@@ -187,6 +187,8 @@ class App:
         )
         if self.brain is not None:
             await self.brain.warmup()
+        if self.voice is not None and self.cfg.voice.ready_chime and await self.voice.chime():
+            self.log.info("ready chime played")
 
     def _start_attention(self) -> None:
         voice = self.voice

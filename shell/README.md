@@ -6,14 +6,36 @@ The face is a **tilted visor with a 1.3" OLED** showing animated eyes (the owner
 the ultrasonic sensor and camera sit below the visor in a recessed, slatted "mouth" grille.
 A USB mini-mic plugs straight into a Pi USB-A port and pokes out of a window in the right side wall. Owner has a 3D printer.
 
-Current version: **v6** (`picrawler_shell.stl` built at 0.35 mm). Not printed yet.
+Current version: **v7**: v6 geometry plus 3-colour accents for a Bambu Lab P2S + AMS (black body, yellow + white accents).
+Built at 0.35 mm.
+
+**v9 (after the first fit test, 9 Dec):** it fits and screws on. Changes: jaw 5 mm narrower each side (`JAW_X` 15.5);
+asymmetric box with room for the cables round the HAT (`CABLE_GAP` 5 mm beyond the Pi's USB/LAN ports on the left and the Pi/HAT edge on the right, 8 mm rear, ~7 mm front;
+the +1 cm version made the legs touch);
+cable room 45 → 35 mm, so the top drops to z 107; screen 10 mm higher (`Z_TILT` 64, the most that fits under the top),
+visor upright (0°) so the OLED snap fingers clear the front-left screw post.
+Camera window 12 × 10 mm at z 39 (the lens sits 5 mm lower than estimated).
+USB/LAN ports are on the robot's right (the viewer's left), so the mic window moved to the left wall, where it merges with the switch slot.
+
+**v8 (after the first test print):** the plugs need ~45 mm above the HAT (`CABLE_H`), so the shell top is at z 117.
+The 15 mm standoffs stay; the printed screw posts reach down to them (z 82), counterbores ~27 mm deep (use a long 2 mm hex key / screwdriver). Screw pattern moved 10 mm to the right seen from the front (`HOLE_X0`, measured L 4 / R 24 mm from the
+camera-bracket edges to the front HAT screws: the Pi board is centred on the robot, its holes are not).
+Knock-on fixes: visor tilt 12° → 3° and a vertical "forehead" above the brow (the OLED corner and the visor hit the front-left
+standoff), corner chamfer 12 → 6 mm (Pi/HAT corners on the right), clearance columns for the real standoffs.
+`python picrawler_shell.py 0.35 --test` builds `picrawler_shell_test.stl`: one colour, 1.2 mm walls thinned from the outside
+(inner fit identical), big windows, ~39 g instead of ~79 g. Use it until all measurements are confirmed.
 
 ## Files
 - `picrawler_shell.py`: the whole model. Signed distance fields on a voxel grid, then marching cubes, then binary STL.
   All dimensions are parameters at the top. `python picrawler_shell.py 0.35` builds the final model,
   `0.8` builds a quick preview.
-- `tools/check_print.py <res>`: must report **0 floating islands** and **0 non-manifold edges** before sending an STL.
-- `tools/preview.py`: shaded 4-view render of the last build, written to `shell_preview.png`.
+- Outputs (all in print orientation):
+  - `picrawler_shell.3mf`: **multi-colour print file**. One object with 3 parts, already assigned to filaments 1/2/3.
+  - `picrawler_shell_{black,yellow,white}.stl`: the same 3 parts as separate STLs (fallback, see Printing).
+  - `picrawler_shell.stl`: the whole shell in one colour.
+- `tools/check_print.py <res>`: must report **0 floating islands** and **0 non-manifold edges** (whole shell and each colour part)
+  before you print. It also reports how many layers need filament swaps.
+- `tools/preview.py`: shaded 4-view render of the last build in filament colours, written to `shell_preview.png`.
 - `tools/render_mounted.py`: the shell on a simplified PiCrawler model. Run `python picrawler_shell.py 0.5` first.
 - Requirements: `numpy scipy scikit-image matplotlib`. No OpenSCAD or CAD needed.
 
@@ -50,7 +72,10 @@ Note: the ultrasonic sensor sits **recessed between the front servos** (deeper t
   Slatted grille band. The visor tilts back 12° above z 54 and has a raised angular frame,
   a brow ridge and cheek plates (45° tops so they print).
 - **OLED:** BerryBase **OLED-12864-B** (1.3", 128 × 64, SH1106, **I2C**, blue, board ~36 × 34 mm, 4 pins on the top edge).
-  It clips into rails behind the visor (glass against the visor, hot glue). Window 32 × 18,
+  Board measured 33 × 33 × 3 mm; the pocket stays at the datasheet size 36 × 34 × 3.2, which fits it perfectly (test print). Snap mount behind the visor (v8): put the bottom edge in first, down behind the two bottom lips onto the stops, then push the top
+  edge forward until the two corner snap fingers click in behind the board (lip overlap `SNAP` 1.2 mm, 0.2 mm play). Pins point
+  backwards from the middle of the top edge, clear of the fingers. To remove it, bend the fingers outwards. PLA fingers: fine for a few
+  insertions, not hundreds. Window 32 × 18,
   centred 17.5 mm up the visor; board centre 19.5 (the screen sits below the board centre). **Not verified with the real part yet.**
 - **Mic:** window 22 × 12 mm in the right side wall (`MIC`: y −11..11, z 58.5..70.5), in front of the Pi's upper USB-A port.
   The mic plugs directly into the Pi (no extension). Put the shell on first, then push the mic in through the window.
@@ -58,6 +83,30 @@ Note: the ultrasonic sensor sits **recessed between the front servos** (deeper t
   (v6 had a top slot fed by a 15 cm extension, but the extension's plug sticks out 3–5 cm from the port and the side wall is only ~2 mm away.)
 - **Openings:** USB-C slot at the rear (x -16..-1, z 61..77), power-switch slot on the left (y -6..14, z 61..77), top vents.
 - ~27 mm above the HAT is left for cables (the owner should tie the servo cables down flat).
+
+## Colours (v7)
+Black body, yellow + white accents. Each colour is its own closed part. The parts touch but do not overlap.
+Every layer with more than one colour costs a filament swap (purge + ~1 min), so the accents stay in a few narrow height bands:
+| accent | colour | height (robot z) | notes |
+|---|---|---|---|
+| hazard panel on the top, rear (yellow frame + diagonal stripes) | yellow | 95–96 | 1 mm deep inlay (`INLAY_D`), first layers on the bed |
+| two forward chevrons on the top, front | white | 95–96 | same inlay |
+| brow ridge over the visor | yellow | ~84–90 | the whole ridge |
+| hazard belt round the lower rim (diagonal stripes, `STRIPE` period) | yellow | 45–51 | outer 3 mm of the wall, not on the face plate |
+| pinstripe above the belt (`PIN_Z`) | white | 52–53.2 | |
+- About 55 of 370 layers (0.2 mm) have 2 colours and about 3 have all 3. Everything else is black only.
+- `VISOR_ACCENT = "white"` or `"yellow"` colours the raised visor frame too. It looks great, but it adds ~150 multi-colour layers
+  (much more purge and print time).
+- `COLOURS` sets the preview colours and the AMS slot order: 1 black, 2 yellow, 3 white.
+
+## Printing (Bambu Studio / OrcaSlicer, P2S + AMS)
+1. Load the AMS: slot 1 black, slot 2 yellow, slot 3 white (PLA). Open `picrawler_shell.3mf`.
+   The object should show 3 parts with filaments 1/2/3. Map them to the matching AMS slots when you send the print.
+   If the 3MF opens without parts or colours, use the fallback: select all three `picrawler_shell_*.stl` at once, import them,
+   answer **Yes** to "load as a single object with multiple parts", then set the filament per part in the object list.
+2. It prints top-down, with no supports (same as v6). Keep the prime tower on.
+   Optional: "Flush into objects' infill" saves little here (the walls are thin).
+3. White over black needs the full 1 mm inlay to stay opaque. Don't reduce `INLAY_D` below ~0.8 mm.
 
 ## Wiring
 OLED → Robot HAT I2C pins with 4 female–female jumpers: VCC → 3.3V, GND → GND, SDA → SDA, SCL → SCL.
@@ -86,3 +135,6 @@ OLED-12864-B display · DUPK-SET-20 jumper set 20 cm · 4× TFM-M2.5X15 standoff
    Also check the Pi's USB ports (which overhang the board by ~2–3 mm) clear the 44.8 mm inner half-width.
 4. If the cables are tied down, `TOP_Z` can drop 10–15 mm.
 5. Optional: paint the grille matte black so the sensor holes disappear.
+6. The 3MF was checked against the layout Bambu Studio 2.09 writes, and it parses fine there.
+   It was not opened in the GUI yet (the Bambu CLI crashes on any project 3MF that has no full project settings).
+   Check that the 3 parts and their filament numbers show up on first import.

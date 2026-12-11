@@ -206,6 +206,49 @@ def wave(times: int = 2) -> list[Frame]:
     return out
 
 
+@dataclass(frozen=True)
+class BodyPose6:
+    """The body over planted feet: shift (mm) and tilt (deg) from the X stand.
+
+    x right, y forward, z up. ``pitch > 0`` lifts the front, ``roll > 0`` lowers the
+    right side, ``yaw > 0`` turns left (counter-clockwise), as in ``Pose``.
+    """
+
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    roll: float = 0.0
+    pitch: float = 0.0
+    yaw: float = 0.0
+
+
+def body_frame(pose: BodyPose6, z: float = STAND_Z) -> Frame:
+    """The X stand with every foot where it is and the body moved to ``pose``.
+
+    Each foot is a fixed floor point; the body frame is turned by yaw, pitch, roll
+    (in that order) and shifted, and the foot is expressed in the new frame.
+    """
+    cy, sy = math.cos(math.radians(pose.yaw)), math.sin(math.radians(pose.yaw))
+    cp, sp = math.cos(math.radians(pose.pitch)), math.sin(math.radians(pose.pitch))
+    cr, sr = math.cos(math.radians(pose.roll)), math.sin(math.radians(pose.roll))
+    # R = Rz(yaw) @ Rx(pitch) @ Ry(roll); a foot in the body frame is R^T (foot - shift).
+    r = (
+        (cy * cr - sy * sp * sr, -sy * cp, cy * sr + sy * sp * cr),
+        (sy * cr + cy * sp * sr, cy * cp, sy * sr - cy * sp * cr),
+        (-cp * sr, sp, cp * cr),
+    )
+    out: Frame = []
+    for leg in range(4):
+        fx, fy = x_body(leg)
+        d = (fx - pose.x, fy - pose.y, z - pose.z)
+        px = r[0][0] * d[0] + r[1][0] * d[1] + r[2][0] * d[2]
+        py = r[0][1] * d[0] + r[1][1] * d[1] + r[2][1] * d[2]
+        pz = r[0][2] * d[0] + r[1][2] * d[1] + r[2][2] * d[2]
+        (hx, hy), (sx, sy_) = HIP_XY[leg], LOCAL_SIGN[leg]
+        out.append([(px - hx) * sx, (py - hy) * sy_, pz])
+    return out
+
+
 def push_up(times: int = 2) -> list[Frame]:
     low, high = PUSH_UP_Z
     out = [x_frame(SIT_Z)]

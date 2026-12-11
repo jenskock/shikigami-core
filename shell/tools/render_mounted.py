@@ -3,7 +3,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 R = 0.5
-gx = np.arange(-115, 115, R); gy = np.arange(-110, 110, R); gz = np.arange(-30, 112, R)
+gx = np.arange(-125, 125, R); gy = np.arange(-110, 110, R); gz = np.arange(-30, 125, R)
 L = np.zeros((len(gx), len(gy), len(gz)), np.uint8)
 FLOOR = -28.0
 
@@ -34,7 +34,7 @@ def put_seg(p0, p1, w, th, lab, taper=1.0):
 ALU, SERVO, ORANGE, PCB, HATC, SENS, TRANS, SHELL, SCREEN, EYE, CAMC = range(1, 12)
 put_box(-50, 50, -42, 42, 0, 2.5, ALU)                  # bottom plate
 put_box(-42.5, 42.5, -28, 28, 50, 52, PCB)              # Raspberry Pi (H 85)
-put_box(-32.5, 32.5, -29, 29, 65, 67, HATC)             # Robot HAT (M 58, F 69 from table)
+put_box(-22.5, 42.5, -29, 29, 65, 67, HATC)             # Robot HAT (M 58, F 69), centred on the holes = 10 mm right of the Pi
 for sx in (-1, 1):
     for sy in (-1, 1):
         x0, x1 = sorted((sx*21.5, sx*43)); y0, y1 = sorted((sy*24, sy*44))
@@ -55,7 +55,7 @@ put_box(-4, 4, -33, -28, 40, 48, CAMC)                  # camera lens (E 46 from
 
 # ---------- shell ----------
 occ = np.load("occ.npy")   # run: python picrawler_shell.py 0.5  first (grid must be 0.5 mm)
-sx0 = idx(-52, gx); sy0 = idx(-44, gy); sz0 = idx(-2, gz)
+sx0 = idx(-55.7, gx); sy0 = idx(-44, gy); sz0 = idx(-2, gz)
 nx, ny, nz = occ.shape
 sub = L[sx0:sx0+nx, sy0:sy0+ny, sz0:sz0+nz]
 sub[occ[:sub.shape[0], :sub.shape[1], :sub.shape[2]]] = SHELL

@@ -3,6 +3,11 @@
 
 backend: picrawler # sim | pidog | picrawler — SoftPicrawler on Mac; env SHIKIGAMI_BACKEND wins
 log_level: INFO
+# Python thread switch interval in ms (Python's default: 5). Each I2C write (servos, OLED,
+# battery) gives the GIL away and must win it back from busy threads (camera, voice): at 5
+# a 12-servo frame took 37 ms on the Pi, see docs/v2-plan.md. Lower = faster writes,
+# slightly more switching overhead.
+gil_switch_ms: 0.5
 
 llm:
   # Requesty EU router (same as ket-chat voice). Local Ollama: http://jesktop:11434/v1
@@ -61,6 +66,7 @@ voice:
   echo_guard: true
   echo_tail_secs: 0.3 # room echo after the last sound; device latency is added on top
   transport: sounddevice # sounddevice | fake (tests and machines without PortAudio)
+  ready_chime: true # two rising notes once everything is up and listening
 
 sim:
   window: true # face/state window (opencv)
@@ -184,6 +190,22 @@ power:
   min_move_v: 7.2 # 2S pack, 1-min median: below -> no walk/turn/dance/push-ups
   critical_v: 6.6 # below -> says so, lies down, powers off (if allow_shutdown)
   dip_hold_s: 30 # Pi under-voltage alarm -> stop at once, no moves this long
+
+# V2 body controller (PiCrawler, docs/v2-plan.md phase 1). While the robot stands in the
+# X, the body breathes and turns/tilts towards what the camera tracks; the eyes lead,
+# the body follows. Walks, turns, gestures and poses take the servos over and hand back.
+body:
+  enabled: true # config/pi.yaml turns it off until it has been tested on the robot
+  hz: 50
+  breath_mm: 2.5 # rise and fall of the body
+  breaths_per_min: 15
+  gaze_yaw_deg: 25 # furthest the body turns towards a face (with the feet planted)
+  gaze_pitch_deg: 7 # furthest it tilts up/down
+  camera_hfov_deg: 54 # Pi camera v1: the body turns by the angle a face is off-centre
+  camera_vfov_deg: 41
+  gain: 0.6 # part of that angle corrected per sighting (lower = calmer, slower)
+  hold_s: 2.5 # nothing to look at this long: back to straight ahead
+  omega: 6.0 # gaze spring, rad/s (higher = snappier; 6 settles in about 0.7 s)
 
 memory:
   path: "data/memory.sqlite3"

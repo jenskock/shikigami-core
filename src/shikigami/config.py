@@ -52,6 +52,7 @@ class VoiceConfig(BaseModel):
     echo_guard: bool = True  # close the mic while the speaker is audible
     echo_tail_secs: float = 0.3  # plus device latency
     transport: VoiceTransport = "sounddevice"
+    ready_chime: bool = True  # a short chime once the robot is up and listening
 
 
 class TTSConfig(BaseModel):
@@ -195,6 +196,22 @@ class PowerConfig(BaseModel):
     dip_hold_s: float = 30.0  # after a Pi under-voltage alarm: no moves this long
 
 
+class BodyConfig(BaseModel):
+    """V2 body controller (PiCrawler): breathing and gaze, see hal/picrawler/body.py."""
+
+    enabled: bool = True
+    hz: float = Field(default=50.0, gt=0.0, le=100.0)
+    breath_mm: float = Field(default=2.5, ge=0.0, le=5.0)
+    breaths_per_min: float = Field(default=15.0, gt=0.0)
+    gaze_yaw_deg: float = Field(default=25.0, ge=0.0, le=30.0)
+    gaze_pitch_deg: float = Field(default=7.0, ge=0.0, le=10.0)
+    camera_hfov_deg: float = 54.0
+    camera_vfov_deg: float = 41.0
+    gain: float = Field(default=0.6, gt=0.0, le=1.0)
+    hold_s: float = 2.5
+    omega: float = Field(default=6.0, gt=0.0)
+
+
 class MemoryConfig(BaseModel):
     path: str = "data/memory.sqlite3"
 
@@ -225,6 +242,9 @@ class EyesConfigModel(BaseModel):
 class Config(BaseModel):
     backend: str = Field(default="sim")  # sim | pidog | picrawler
     log_level: str = "INFO"
+    # Python thread switch interval (ms; Python's default is 5). Every I2C write gives
+    # the GIL away and must win it back from busy threads: lower = faster servo frames.
+    gil_switch_ms: float = Field(default=0.5, ge=0.1, le=5.0)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     stt: STTConfig = Field(default_factory=STTConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
@@ -238,6 +258,7 @@ class Config(BaseModel):
     ultrasonic: UltrasonicConfig = Field(default_factory=UltrasonicConfig)
     oled: OledConfig = Field(default_factory=OledConfig)
     power: PowerConfig = Field(default_factory=PowerConfig)
+    body: BodyConfig = Field(default_factory=BodyConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     personality: PersonalityRef = Field(default_factory=PersonalityRef)
     eyes: EyesConfigModel = Field(default_factory=EyesConfigModel)
@@ -292,6 +313,8 @@ def load_config(path: str | Path | None = None) -> Config:
         cfg.backend = v
     if v := _env("SHIKIGAMI_LOG_LEVEL"):
         cfg.log_level = v
+    if v := _env("SHIKIGAMI_BODY"):  # body controller on/off for one run
+        cfg.body.enabled = v.strip().lower() in _TRUE
     if v := _env("SHIKIGAMI_CAMERA"):
         cfg.camera.backend = v
     if v := _env("SHIKIGAMI_CAMERA_FILE"):

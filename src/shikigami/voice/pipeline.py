@@ -60,6 +60,7 @@ from ..brain.agent import Brain
 from ..config import Config
 from ..memory.store import MemoryStore
 from .barge_in import MotionAwareVADUserTurnStartStrategy
+from .chime import ready_chime
 from .mute import ManualMuteStrategy, MicMute
 from .openai_compat_tts import FreeTextVoiceOpenAITTSService
 from .piper_http import PiperHttpTTSService
@@ -520,6 +521,15 @@ class VoiceSession(ToolHooks):
     @property
     def transport(self) -> BaseTransport | None:
         return self._transport
+
+    async def chime(self) -> bool:
+        """The "ready" chime on the speaker. False without a speaker."""
+        transport = self._transport
+        play = getattr(transport, "play_pcm", None)
+        if play is None:
+            return False
+        rate = int(getattr(transport, "output_rate", self._cfg.sim.sample_rate))
+        return await play(ready_chime(rate))
 
     def set_muted(self, muted: bool) -> None:
         self._mute.set_muted(muted)

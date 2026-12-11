@@ -25,11 +25,21 @@ def test_load_default_config(monkeypatch):
     assert cfg.voice.echo_guard is True
     assert cfg.voice.echo_tail_secs == 0.3
     assert cfg.voice.transport == "sounddevice"
+    assert cfg.gil_switch_ms <= 1.0  # 5 ms (Python's default) made servo frames 37 ms
 
 
 def test_env_overrides_backend(monkeypatch):
     monkeypatch.setenv("SHIKIGAMI_BACKEND", "sim")
     assert load_config().backend == "sim"
+
+
+def test_body_controller_can_be_switched_per_run(monkeypatch):
+    monkeypatch.delenv("SHIKIGAMI_BODY", raising=False)
+    pi = REPO_ROOT / "config" / "pi.yaml"
+    assert load_config().body.enabled  # sim
+    assert load_config(pi).body.enabled  # robot
+    monkeypatch.setenv("SHIKIGAMI_BODY", "0")  # one run with V1 behaviour
+    assert not load_config(pi).body.enabled
 
 
 def test_env_overrides_llm(monkeypatch):

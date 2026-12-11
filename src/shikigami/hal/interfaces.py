@@ -156,6 +156,10 @@ class Expression(abc.ABC):
     @abc.abstractmethod
     async def speak_visual(self, active: bool) -> None: ...
 
+    async def look_at(self, x: float, y: float) -> None:
+        """Point the eyes at image position (x right, y up, -1..1). Default: no-op."""
+        return None
+
     @abc.abstractmethod
     async def stop(self) -> None: ...
 

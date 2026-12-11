@@ -78,14 +78,14 @@ class FaceTracker:
             body = None if stale or not absent else self._follow_target(res, now)
             if body is not None:
                 bx, by = body.center[0], body.y + body.h * 0.2
-                await self._motion.look_at(bx * 2 - 1, -(by * 2 - 1))
+                await self._look(bx * 2 - 1, -(by * 2 - 1))
             return
         self._last_face_t = now
         face = max(faces, key=lambda d: d.area)
         fx, fy = face.center
         cx = fx * 2 - 1
         cy = -(fy * 2 - 1)
-        await self._motion.look_at(cx, cy)
+        await self._look(cx, cy)
         if now - self._last_act < self._cfg.face_cooldown_s:
             return
         self._last_act = now
@@ -96,6 +96,11 @@ class FaceTracker:
             )
             await self._expression.emote("curious")
             self._log.info("face seen at (%.2f, %.2f) — looking", cx, cy)
+
+    async def _look(self, x: float, y: float) -> None:
+        """Eyes first (they jump), then the body (it follows on its springs)."""
+        await self._expression.look_at(x, y)
+        await self._motion.look_at(x, y)
 
     def _follow_target(self, res: PerceptionResult, now: float) -> Detection | None:
         objs = res.objects
