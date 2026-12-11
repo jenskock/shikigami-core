@@ -1,4 +1,4 @@
-.PHONY: sync run-sim test lint fmt deploy deploy-run setup-pi calibrate calibrate-check servo-check body-spike setup-piper setup-whisper setup-vision enroll-face
+.PHONY: sync run-sim test lint fmt deploy deploy-run setup-pi calibrate calibrate-check servo-check body-spike voice-lines setup-piper setup-whisper setup-vision enroll-face
 
 UV ?= uv
 
@@ -52,6 +52,11 @@ body-spike: ## V2 phase 0: continuous body motion, servo write rate + power (run
 	  ssh "$$H" "systemctl --user stop shikigami.service 2>/dev/null || true" && \
 	  ssh -tt -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$$H" \
 	    "cd $$D && .venv/bin/python -u scripts/body_spike.py $(SPIKE_ARGS)" < /dev/tty'
+
+voice-lines: ## record Kogane's interjections once in the robot's voice (run `make deploy` first; restarts the service)
+	@bash -c 'set -a; [[ -f .env ]] && source .env; set +a; H="$${DEPLOY_HOST:-pi@raspberrypi.local}"; \
+	  D="$${DEPLOY_REMOTE_DIR:-/home/pi/shikigami-core}"; \
+	  ssh "$$H" "cd $$D && SHIKIGAMI_CONFIG=config/pi.yaml .venv/bin/python -u scripts/make_voice_lines.py $(VOICE_ARGS) && systemctl --user restart shikigami.service"'
 
 setup-piper: ## install piper-tts + German voice, start the TTS server (on jesktop or locally)
 	bash scripts/setup-piper.sh

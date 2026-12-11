@@ -210,6 +210,19 @@ class BodyConfig(BaseModel):
     gain: float = Field(default=0.6, gt=0.0, le=1.0)
     hold_s: float = 2.5
     omega: float = Field(default=6.0, gt=0.0)
+    conversation: bool = True  # phase 2: posture per conversation phase, nods, speech motion
+
+
+class SoundsConfig(BaseModel):
+    """Short interjections in Kogane's voice (app/sounds.py, voice/voice_lines.py)."""
+
+    enabled: bool = True
+    lines_dir: str = "data/voice_lines"  # made once: `make voice-lines`
+    volume: float = Field(default=1.0, ge=0.0, le=1.0)  # relative to speech
+    min_gap_s: float = 6.0  # at most one sound this often
+    hm_after_s: float = 0.8  # "hm?" only when the answer takes longer than this
+    hm_chance: float = Field(default=0.3, ge=0.0, le=1.0)  # ...and then only sometimes
+    hm_min_gap_s: float = 60.0  # ...and at most this often
 
 
 class MemoryConfig(BaseModel):
@@ -259,6 +272,7 @@ class Config(BaseModel):
     oled: OledConfig = Field(default_factory=OledConfig)
     power: PowerConfig = Field(default_factory=PowerConfig)
     body: BodyConfig = Field(default_factory=BodyConfig)
+    sounds: SoundsConfig = Field(default_factory=SoundsConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     personality: PersonalityRef = Field(default_factory=PersonalityRef)
     eyes: EyesConfigModel = Field(default_factory=EyesConfigModel)

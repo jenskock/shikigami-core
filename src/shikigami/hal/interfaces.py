@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import abc
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -79,6 +80,20 @@ class Motion(abc.ABC):
 
     @abc.abstractmethod
     async def play_action(self, name: str) -> None: ...
+
+    def set_phase(self, phase: str) -> None:
+        """Conversation phase (idle | listening | thinking | speaking) for the body's
+        posture. Default: no-op (bodies without a continuous controller)."""
+        return
+
+    def set_speech_level(self, level: Callable[[], float] | None) -> None:
+        """Source of the robot's own voice loudness (0..1) for speech motion. Default: no-op."""
+        return
+
+    def gesture(self, name: str, intensity: float = 1.0) -> bool:
+        """A short procedural body gesture (nod, tilt, perk, ...) on top of whatever the
+        body does. False = not available now (no controller, not standing, unknown)."""
+        return False
 
 
 @dataclass(frozen=True)

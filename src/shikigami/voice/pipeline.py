@@ -454,6 +454,7 @@ class VoiceSession(ToolHooks):
         note_tool_line: Callable[[Action], None],
         on_ui: Callable[..., None] | None = None,
         on_heard: Callable[[str], Awaitable[None]] | None = None,
+        on_phase: Callable[[str], None] | None = None,
         vision_tool: Callable[[str, dict], Awaitable[dict]] | None = None,
         vision_tools: tuple[str, ...] = (),
         log: logging.Logger | None = None,
@@ -472,6 +473,8 @@ class VoiceSession(ToolHooks):
         self._note_tool_line = note_tool_line
         self._on_ui = on_ui
         self._on_heard = on_heard
+        self._on_phase = on_phase
+        self._phase = "idle"
         self.vision_tool = vision_tool
         self.vision_tools = vision_tools  # empty = all
         self._log = log or logging.getLogger("shikigami.voice")
@@ -522,14 +525,23 @@ class VoiceSession(ToolHooks):
     def transport(self) -> BaseTransport | None:
         return self._transport
 
+    @property
+    def output_rate(self) -> int:
+        return int(getattr(self._transport, "output_rate", self._cfg.sim.sample_rate))
+
+    @property
+    def user_speaking(self) -> bool:
+        return self._user_speaking
+
+    async def play_pcm(self, pcm: bytes) -> bool:
+        """A sound that is not speech (mono int16 at ``output_rate``) through the speech
+        queue, so the echo guard covers it. False without a speaker."""
+        play = getattr(self._transport, "play_pcm", None)
+        return bool(play is not None and await play(pcm))
+
     async def chime(self) -> bool:
         """The "ready" chime on the speaker. False without a speaker."""
-        transport = self._transport
-        play = getattr(transport, "play_pcm", None)
-        if play is None:
-            return False
-        rate = int(getattr(transport, "output_rate", self._cfg.sim.sample_rate))
-        return await play(ready_chime(rate))
+        return await self.play_pcm(ready_chime(self.output_rate))
 
     def set_muted(self, muted: bool) -> None:
         self._mute.set_muted(muted)
@@ -924,8 +936,21 @@ class VoiceSession(ToolHooks):
         self.finish_turn()
 
     def _ui(self, **fields: object) -> None:
+        status = fields.get("status")
+        if isinstance(status, str) and status != getattr(self, "_phase", None):
+            self._phase = status
+            if getattr(self, "_on_phase", None) is not None:
+                try:
+                    self._on_phase(status)  # the body's conversation posture
+                except Exception:
+                    self._log.exception("on_phase(%s) failed", status)
         if self._on_ui is not None:
             self._on_ui(**fields)
+
+    def speech_level(self) -> float:
+        """Loudness of what the speaker plays right now, 0..1 (0 without a speaker)."""
+        speaker = getattr(self._transport, "speaker", None)
+        return float(getattr(speaker, "level", 0.0)) if speaker is not None else 0.0
 
     def _note_ttfa(self) -> None:
         if self._ttfa_t0 is None or self._ttfa_ms is not None:

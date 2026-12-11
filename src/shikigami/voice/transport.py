@@ -52,6 +52,17 @@ _AUDIBLE_PEAK = 32
 _PLAYOUT_SECS = 0.12
 
 
+_SPEECH_FULL_RMS = 6000.0  # int16 RMS that counts as "loud" speech (level 1.0)
+
+
+def speech_level(samples) -> float:
+    """Loudness of an int16 block, 0..1 (RMS against loud speech)."""
+    if not len(samples):
+        return 0.0
+    rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
+    return min(1.0, rms / _SPEECH_FULL_RMS)
+
+
 class SpeakerActivity:
     """Whether the speaker is audible at the mic right now.
 
@@ -64,6 +75,9 @@ class SpeakerActivity:
         self._tail = max(0.0, float(tail_secs))
         self._latency = 0.0
         self._last = float("-inf")
+        # loudness of the block playing now, 0..1 (speech motion); written by the device
+        # callback, read by the body thread: a float assignment needs no lock
+        self.level = 0.0
 
     @property
     def hold_secs(self) -> float:
@@ -330,6 +344,7 @@ class _SoundOutput(BaseOutputTransport):
         samples = np.frombuffer(audio, dtype=np.int16)
         if samples.size and int(np.abs(samples.astype(np.int32)).max()) > _AUDIBLE_PEAK:
             self._speaker.mark()
+        self._speaker.level = speech_level(samples)
         if self._volume < 1.0 and samples.size:
             return (samples.astype(np.float32) * self._volume).astype(np.int16).tobytes()
         return audio

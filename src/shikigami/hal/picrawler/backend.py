@@ -137,6 +137,7 @@ def body_settings(cfg, *, camera_on_body: bool) -> BodySettings | None:
         gain=b.gain,
         hold_s=b.hold_s,
         omega=b.omega,
+        conversation=b.conversation,
     )
 
 

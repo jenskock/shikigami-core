@@ -387,6 +387,65 @@ Still open from phase 0:
 2. Why motion writes take about 2.4× as long as bench writes (same transactions, new
    values). Not important at 4 ms.
 
+### Phase 2 status
+
+Step 1, the body in the conversation, is built and tested in the sim and unit tests
+(`body.conversation: true`):
+
+- `VoiceSession` reports its status (`listening`, `thinking`, `speaking`, `idle`) to
+  `motion.set_phase`. Listening starts on voice activity, so the body reacts before
+  the transcript or the model.
+- Postures per phase (`POSTURES` in `hal/picrawler/body.py`) on their own springs
+  (~0.2 s to 63 %): listening = perked up, looking up, breathing held (quiet servos
+  while the mic listens); thinking = looking away 7° to a random side, tilted, looking
+  up; speaking = slightly up, plus motion with its own voice (pitch with loudness, small
+  roll and yaw sway), from the speaker callback's RMS (`SpeakerActivity.level`).
+- Nods while someone talks: the first after 2 s, then every 2.5–4.5 s.
+- Procedural gestures on top (`GESTURES`): nod, double_nod, shake, tilt, perk, flinch,
+  droop, nuzzle. Strong faces use them instead of the held `look up/down` clips
+  (`BODY_GESTURES` in `app/loop.py`: love = nuzzle, surprised = perk, scared = flinch,
+  sad/sleepy = droop, angry = shake); happy keeps the wave clip.
+- With the camera on the body, gaze tracking now estimates the face from the whole pose
+  sent, so posture offsets (looking away while thinking) are not tracked away.
+- At the widest upward gaze plus the perked posture a gesture can push the pose out of
+  reach; the fitting then shrinks the whole pose to about 70 % while the gesture runs.
+
+Tested on the robot: the owner judged it as working well.
+
+Step 2, sounds between words. A first version synthesized BD-X-style chirps and trills;
+the owner found them too robotic and hard to read for someone who does not know Kogane.
+Replaced by **short interjections in Kogane's own voice** (`sounds:` in
+`config/default.yaml`):
+
+- `voice/voice_lines.py`: the phrases per moment (`PHRASES`, German, several variants:
+  "Hm…", "Huch!", "Oh, hey!", "Oh? Hallo?", "Ooh!", "Uaaah…", "Hehe."). Rendered
+  **once** with the configured TTS voice over its REST API (ElevenLabs, OpenAI-compatible
+  or piper-http), silence trimmed, stored as WAV in `data/voice_lines/<voice key>/`. The
+  key covers provider, model, voice and its settings: a new voice gets its own folder.
+  At runtime the files are only read: instant, no network, no cost per use.
+- `make voice-lines` renders them on the robot (its voice, its .env) and restarts the
+  service; a second run makes only what is missing. Without files Kogane stays silent
+  between words and logs the command.
+- `app/sounds.py` decides when, locally and without the LLM: "Oh, hey!" when someone
+  known arrives (the LLM's greeting by name follows), "Oh? Hallo?" for a stranger,
+  "Ooh!" for a pet (70 %), "Huch!" on touch, a yawn at bedtime. A variant is never
+  picked twice in a row.
+- Never while the robot or someone speaks, never when told to be quiet, at most one
+  line every 6 s.
+- The "Hm…" while it thinks only now and then (owner's wish): only right after someone
+  spoke (not after a tool call mid-turn), only when the answer takes longer than
+  0.8 s, then with a 30 % chance, and at most once a minute.
+- They go through the speech queue like the chime: the echo guard covers them and the
+  body moves with them as with speech.
+- "pleased" ("Hehe.") has no trigger yet: it waits for the touch pads (H4).
+
+Tested on the robot, 2026-12-11: `make voice-lines` made the 19 phrases with the
+ElevenLabs voice; "Oh, hey!" came 0.8 s after the owner came back into view, "Uaaah…"
+at bedtime, and the "Hm…" stayed rare (four turns, four misses on the 30 % roll). Every
+skipped line is logged with its reason (`no <moment> line: …`).
+
+**Phase 2 is done.**
+
 ## Risks
 
 - **Power.** Continuous motion adds steady current draw. Without H1, phase 0 may fail;

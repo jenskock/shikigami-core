@@ -8,6 +8,7 @@ import logging
 import re
 import sys
 import time
+from pathlib import Path
 from typing import Any, assert_never
 
 from ..brain.actions import (
@@ -37,8 +38,10 @@ from ..perception.pipeline import describe_view, known_in_view
 from ..perception.recognition import MAX_PER_NAME, FaceGallery, build_recognizer
 from ..reflexes.loop import ReflexLoop
 from ..voice.pipeline import VoiceSession
+from ..voice.voice_lines import VoiceLines
 from .bus import EventBus
 from .latency import LatencyTracker
+from .sounds import SoundReactions
 from .stdin_lines import StdinLines
 from .webcam import CameraWebServer
 
@@ -84,6 +87,17 @@ EMOTE_GESTURES: dict[str, tuple[str, ...]] = {
     "angry": ("push up", "stand"),
 }
 
+# With a continuous body controller the same faces get short procedural gestures:
+# no clip, no held pose, the body keeps breathing and following the face.
+BODY_GESTURES: dict[str, str] = {
+    "love": "nuzzle",
+    "surprised": "perk",
+    "scared": "flinch",
+    "sad": "droop",
+    "sleepy": "droop",
+    "angry": "shake",
+}
+
 
 class App:
     def __init__(
@@ -113,6 +127,7 @@ class App:
         self.looker: Looker | None = None
         self._vision_tools: tuple[str, ...] = ()
         self.attention: AttentionPolicy | None = None
+        self.sounds: SoundReactions | None = None
         self._reflex_task: asyncio.Task | None = None
         self._turn_lock = asyncio.Lock()
         self._body_lock = asyncio.Lock()
@@ -153,14 +168,19 @@ class App:
                 note_tool_line=self._note_tool,
                 on_ui=self._set_sim_state,
                 on_heard=self._on_voice_heard,
+                on_phase=self._on_phase,
                 vision_tool=self.vision_tool if self._vision_tools else None,
                 vision_tools=self._vision_tools,
                 log=logging.getLogger("shikigami.voice"),
             )
             await self.voice.start()
+            set_level = getattr(self.hal.motion, "set_speech_level", None)
+            if set_level is not None:
+                set_level(self.voice.speech_level)
             if self.voice.listening:
                 self._set_sim_state(status="idle", mic="idle")
         self._start_attention()
+        self._start_sounds()
         tracker = None
         if self.cfg.perception.track_faces and self.perception is not None:
             tracker = FaceTracker(
@@ -189,6 +209,33 @@ class App:
             await self.brain.warmup()
         if self.voice is not None and self.cfg.voice.ready_chime and await self.voice.chime():
             self.log.info("ready chime played")
+
+    def _on_phase(self, phase: str) -> None:
+        """Conversation phase from the voice session: the body's posture, the "hm?"."""
+        set_phase = getattr(self.hal.motion, "set_phase", None)
+        if set_phase is not None:
+            set_phase(phase)
+        if self.sounds is not None:
+            self.sounds.on_phase(phase)
+
+    def _start_sounds(self) -> None:
+        voice = self.voice
+        if voice is None or not self.cfg.sounds.enabled:
+            return
+        attention = self.attention
+
+        def quiet() -> bool:
+            told = attention is not None and attention.quiet
+            return voice.bot_speaking or voice.user_speaking or told
+
+        root = Path(self.cfg.sounds.lines_dir)
+        if not root.is_absolute():
+            root = REPO_ROOT / root
+        lines = VoiceLines.load(self.cfg, root, voice.output_rate)
+        self.sounds = SoundReactions(self.cfg.sounds, lines, play=voice.play_pcm, quiet=quiet)
+        self.bus.subscribe("person_arrived", self.sounds.on_arrived)
+        self.bus.subscribe("object_appeared", self.sounds.on_object)
+        self.bus.subscribe("touch", self.sounds.on_touch)
 
     def _start_attention(self) -> None:
         voice = self.voice
@@ -552,6 +599,8 @@ class App:
         deadline = time.monotonic() + _SLEEP_SPEECH_WAIT_S
         while self.voice is not None and self.voice.bot_speaking and time.monotonic() < deadline:
             await asyncio.sleep(0.2)
+        if self.sounds is not None:
+            await self.sounds.say("yawn", force=True)
         motion = self.hal.motion
         try:
             async with self._body_lock:
@@ -594,8 +643,9 @@ class App:
         """Play the face's body gesture in the background, only while the body is idle."""
         name = emote.lower().strip()
         steps = EMOTE_GESTURES.get(name)
+        body = BODY_GESTURES.get(name)
         if (
-            not steps
+            not (steps or body)
             or not self.cfg.reflexes.emote_gestures
             or self._posture != "stand"
             or self.hal.motion.moving
@@ -607,6 +657,13 @@ class App:
             last_name, last_at = self._last_gesture
             if last_name == name or now - last_at < self.cfg.reflexes.gesture_cooldown_s:
                 return
+        gesture = getattr(self.hal.motion, "gesture", None)
+        if body is not None and gesture is not None and gesture(body):
+            self._last_gesture = (name, now)
+            self.log.info("gesture %s (%s)", body, name)
+            return
+        if not steps:
+            return
         self._last_gesture = (name, now)
         task = asyncio.create_task(self._run_gesture(steps), name=f"gesture-{emote}")
         self._gestures.add(task)

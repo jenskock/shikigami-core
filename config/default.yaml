@@ -206,6 +206,22 @@ body:
   gain: 0.6 # part of that angle corrected per sighting (lower = calmer, slower)
   hold_s: 2.5 # nothing to look at this long: back to straight ahead
   omega: 6.0 # gaze spring, rad/s (higher = snappier; 6 settles in about 0.7 s)
+  # Phase 2: perks up when you start talking, looks away while it thinks, moves with its
+  # own voice, nods now and then while you talk. Strong faces get small body gestures.
+  conversation: true
+
+# Short interjections in Kogane's own voice (V2 phase 2): local and instant, no LLM.
+# "Oh, hey!" when someone it knows arrives, "Oh? Hallo?" for a stranger, "Ooh!" for a pet,
+# "Huch!" on touch, a yawn at bedtime, and now and then a "Hm…" while it thinks. Never
+# while anyone speaks or when told quiet. Recorded once per voice: `make voice-lines`.
+sounds:
+  enabled: true
+  lines_dir: data/voice_lines
+  volume: 1.0 # relative to speech
+  min_gap_s: 6 # at most one sound this often
+  hm_after_s: 0.8 # "hm?" only when the answer takes longer than this...
+  hm_chance: 0.3 # ...then only sometimes...
+  hm_min_gap_s: 60 # ...and at most once a minute
 
 memory:
   path: "data/memory.sqlite3"

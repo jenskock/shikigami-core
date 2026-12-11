@@ -300,6 +300,21 @@ class PicrawlerMotion(Motion):
         if self._body_live:
             self.body.reset()
 
+    def set_phase(self, phase: str) -> None:
+        if self.body is not None:
+            self._log.debug("[picrawler] conversation phase: %s", phase)
+            self.body.set_phase(phase)
+
+    def set_speech_level(self, level) -> None:
+        if self.body is not None:
+            self.body.speech_level = level
+
+    def gesture(self, name: str, intensity: float = 1.0) -> bool:
+        """Only while the body controller moves the body (standing in the X, no clip)."""
+        if self.body is None or not self._body_live or self._clip or self._resting:
+            return False
+        return self.body.gesture(name, intensity)
+
     def start_body(self) -> None:
         """Start the body thread (no-op without a BodyController)."""
         if self.body is None or self._body_thread is not None:
