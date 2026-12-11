@@ -91,6 +91,9 @@ class SoundReactions:
     async def on_object(self, _event: Any) -> None:
         await self.say("pet", chance=0.7)
 
+    async def on_wake(self) -> None:
+        await self.say("waking", force=True)
+
     async def on_touch(self, _event: Any) -> None:
         await self.say("startled")
 

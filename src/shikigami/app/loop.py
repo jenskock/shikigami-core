@@ -26,6 +26,7 @@ from ..brain.actions import (
 from ..brain.affect import Affect
 from ..brain.agent import Brain
 from ..brain.attention import AttentionPolicy
+from ..brain.behaviour import Actions, Behaviour
 from ..config import REPO_ROOT, Config
 from ..hal.interfaces import HAL
 from ..hal.sim.state import SimState
@@ -131,6 +132,8 @@ class App:
         self.sounds: SoundReactions | None = None
         self.affect: Affect | None = None
         self._affect_task: asyncio.Task | None = None
+        self.behaviour: Behaviour | None = None
+        self._behaviour_task: asyncio.Task | None = None
         self._mood_line = ""
         self._reflex_task: asyncio.Task | None = None
         self._turn_lock = asyncio.Lock()
@@ -203,6 +206,7 @@ class App:
         )
         self._reflex_task = asyncio.create_task(self._reflex.run())
         self._start_affect()
+        self._start_behaviour()
         listening = self.voice.listening if self.voice is not None else False
         self.log.info(
             "app started (backend=%s, input=%s, voice=%s)",
@@ -279,6 +283,73 @@ class App:
             except Exception:
                 self.log.exception("affect tick failed")
             last = now
+
+    def _start_behaviour(self) -> None:
+        """What it does on its own between conversations (needs the inner state)."""
+        if not self.cfg.behaviour.enabled or self.affect is None:
+            return
+        voice, motion, face = self.voice, self.hal.motion, self.hal.expression
+
+        async def seek(name: str) -> bool:
+            return self.attention is not None and await self.attention.seek_company(name)
+
+        async def woke() -> None:
+            if self.sounds is not None:
+                await self.sounds.on_wake()
+
+        def conversing() -> bool:
+            return voice is not None and (
+                not voice.idle or voice.user_speaking or voice.bot_speaking
+            )
+
+        def no_op(*_a, **_k) -> bool:
+            return False
+
+        actions = Actions(
+            glance=getattr(motion, "glance", no_op),
+            eyes=face.look_at,
+            set_phase=getattr(motion, "set_phase", no_op),
+            emote=face.emote,
+            gesture=getattr(motion, "gesture", no_op),
+            seek=seek,
+            woke=woke,
+            conversing=conversing,
+            last_turn=lambda: voice.last_turn_t if voice is not None else 0.0,
+        )
+        behaviour = Behaviour(self.cfg.behaviour, self.affect, actions)
+        self.behaviour = behaviour
+
+        async def arrived(_event) -> None:
+            await behaviour.wake("face")
+
+        async def touch(_event) -> None:
+            await behaviour.wake("touch")
+
+        async def pet(event) -> None:
+            behaviour.on_object(str((event.payload or {}).get("label") or ""), True)
+            await behaviour.wake("pet")
+
+        async def pet_gone(event) -> None:
+            behaviour.on_object(str((event.payload or {}).get("label") or ""), False)
+
+        self.bus.subscribe("person_arrived", arrived)
+        self.bus.subscribe("touch", touch)
+        self.bus.subscribe("object_appeared", pet)
+        self.bus.subscribe("object_gone", pet_gone)
+        self._behaviour_task = asyncio.create_task(self._behaviour_loop(), name="behaviour")
+
+    async def _behaviour_loop(self) -> None:
+        behaviour = self.behaviour
+        assert behaviour is not None
+        period = 1.0 / self.cfg.behaviour.hz
+        while True:
+            await asyncio.sleep(period)
+            try:
+                await behaviour.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.log.exception("behaviour tick failed")
 
     def _affect_status(self) -> dict[str, float] | None:
         """The inner state's numbers for the web page (None = no inner state)."""
@@ -500,6 +571,10 @@ class App:
         return None
 
     async def stop(self) -> None:
+        if self._behaviour_task is not None:
+            self._behaviour_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._behaviour_task
         if self._affect_task is not None:
             self._affect_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -526,6 +601,7 @@ class App:
         st = self._ui_state
         return {
             "mood": st.mood or "—",
+            "activity": (self.behaviour.activity.replace("_", " ") if self.behaviour else "—"),
             "face": self.hal.expression.current_emotion or "—",
             "motion": st.last_motion or "—",
             "status": st.status or "—",

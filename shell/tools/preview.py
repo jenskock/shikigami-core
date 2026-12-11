@@ -26,5 +26,5 @@ def view(ax, az, el, title):
 
 fig, axs = plt.subplots(2, 2, figsize=(11, 11))
 view(axs[0, 0], 0, 0, "front"); view(axs[0, 1], 35, 20, "front-left, above")
-view(axs[1, 0], 180, 15, "rear"); view(axs[1, 1], 0, 70, "top")
+view(axs[1, 0], 90, 0, "side"); view(axs[1, 1], 0, 70, "top")
 plt.tight_layout(); plt.savefig("shell_preview.png", dpi=110)

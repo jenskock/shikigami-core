@@ -240,6 +240,23 @@ class AffectConfig(BaseModel):
     save_every_s: float = 60.0
 
 
+class BehaviourConfig(BaseModel):
+    """What it does on its own between conversations (brain/behaviour.py)."""
+
+    enabled: bool = True
+    hz: float = Field(default=2.0, gt=0.0, le=10.0)
+    engaged_s: float = 30.0  # a turn this recent: still in a conversation
+    doze_energy: float = Field(default=0.35, ge=0.0, le=1.0)  # below: it may doze off...
+    doze_after_s: float = 300.0  # ...after this long without a conversation
+    seek_social: float = Field(default=0.6, ge=0.0, le=1.0)  # lonely above this...
+    seek_after_s: float = 120.0  # ...and someone it knows quiet this long: start a chat
+    seek_cooldown_s: float = 1200.0  # at most one such try this often
+    glance_every_s: tuple[float, float] = (4.0, 10.0)  # alone: look around this often
+    glance_aside_every_s: tuple[float, float] = (15.0, 35.0)  # watching: a glance aside
+    look_yaw_deg: float = 25.0
+    look_up_deg: float = 7.0
+
+
 class MemoryConfig(BaseModel):
     path: str = "data/memory.sqlite3"
 
@@ -289,6 +306,7 @@ class Config(BaseModel):
     body: BodyConfig = Field(default_factory=BodyConfig)
     sounds: SoundsConfig = Field(default_factory=SoundsConfig)
     affect: AffectConfig = Field(default_factory=AffectConfig)
+    behaviour: BehaviourConfig = Field(default_factory=BehaviourConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     personality: PersonalityRef = Field(default_factory=PersonalityRef)
     eyes: EyesConfigModel = Field(default_factory=EyesConfigModel)

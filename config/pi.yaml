@@ -14,6 +14,9 @@ sim:
   # current, but at 0.5 the servos drowned out speech during gestures.
   speaker_volume: 1.0
 
+camera:
+  flip: both # camera board is mounted upside down in the shell -> rotate 180°
+
 webcam:
   enabled: true
   host: "" # all interfaces, IPv4 + IPv6 — the FritzBox name resolves to both (no login)

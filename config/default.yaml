@@ -234,6 +234,17 @@ affect:
   mood_tau_s: 600 # how long a mood lingers
   social_rise_tau_s: 3600 # alone: the need for company builds over about an hour
 
+# What it does on its own between conversations (V2 phase 5): looking around when alone
+# (more when bored, less when tired), watching who is there with a glance aside now and
+# then, starting a chat when lonely and someone it knows is quiet, dozing when tired.
+behaviour:
+  enabled: true
+  doze_energy: 0.35 # below this energy it may doze off...
+  doze_after_s: 300 # ...after this long without a conversation
+  seek_social: 0.6 # lonely above this, and someone it knows quiet for...
+  seek_after_s: 120 # ...this long: it starts a little chat
+  seek_cooldown_s: 1200 # at most every 20 min
+
 memory:
   path: "data/memory.sqlite3"
 

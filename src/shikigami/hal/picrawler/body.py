@@ -12,7 +12,10 @@ Every tick the body gets a pose from layers, added up:
 - gestures (``gesture``): short procedural curves (nod, tilt, perk, flinch, droop,
   shake, nuzzle) on top of everything else;
 - mood (``set_tone``, phase 3): a slow offset in height and head tilt, and the breathing
-  rate and depth (tired = low, slow and deep; lively = higher and quicker).
+  rate and depth (tired = low, slow and deep; lively = higher and quicker);
+- glances (``glance``, phase 5): the behaviour looks somewhere on purpose (around the
+  room, briefly aside); for ``hold_s`` that wins over face tracking, then tracking and
+  the drift back to straight ahead take over again.
 
 On the robot the camera sits on the body. A face's image position is measured
 relative to where the body points right now (the whole pose, posture included), so
@@ -43,7 +46,7 @@ Solver = Callable[[Frame], tuple[list[float], bool]]
 
 _FIT_STEPS = 8  # bisection steps when a pose has to be pulled back towards neutral
 
-PHASES = ("idle", "listening", "thinking", "speaking")
+PHASES = ("idle", "listening", "thinking", "speaking", "dozing")
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,8 @@ POSTURES: dict[str, Posture] = {
     # people look away and up while they think
     "thinking": Posture(z=1.0, pitch=4.0, roll=3.0, yaw=7.0, breath=0.8),
     "speaking": Posture(z=1.5, pitch=1.5, breath=0.5),
+    # phase 5: sunk down, head low, breathing slow and deep (the mood's tone adds to it)
+    "dozing": Posture(z=-4.0, pitch=-5.0, breath=1.6),
 }
 
 
@@ -193,6 +198,7 @@ class BodyController:
         self._written: list[float] | None = None
         self._gestures: list[_Running] = []
         self._next_nod = math.inf
+        self._glance_until = -math.inf
         self.phase = "idle"
         self.speech_level: Callable[[], float] | None = None
         self.pose = BodyPose6()  # last pose sent (after fitting)
@@ -202,6 +208,8 @@ class BodyController:
     def look(self, x: float, y: float) -> None:
         """A target at image position (x right, y up, -1..1)."""
         s = self.s
+        if self._t < self._glance_until:
+            return  # looking somewhere on purpose right now
         x = max(-1.0, min(1.0, float(x)))
         y = max(-1.0, min(1.0, float(y)))
         self._last_look = self._t
@@ -218,6 +226,14 @@ class BodyController:
         else:
             self._yaw.set_target(-x * s.gaze_yaw_deg)  # yaw > 0 turns left
             self._pitch.set_target(y * s.gaze_pitch_deg)  # pitch > 0 lifts the front
+
+    def glance(self, yaw: float, pitch: float, hold_s: float = 1.5) -> None:
+        """Look at (yaw, pitch) degrees on purpose; face tracking waits ``hold_s``."""
+        s = self.s
+        self._yaw.set_target(_clamp(yaw, s.gaze_yaw_deg))
+        self._pitch.set_target(_clamp(pitch, s.gaze_pitch_deg))
+        self._glance_until = self._t + max(0.0, hold_s)
+        self._last_look = self._t + max(0.0, hold_s)  # the drift back waits for the glance
 
     def set_phase(self, phase: str) -> None:
         """Conversation phase: idle | listening | thinking | speaking."""

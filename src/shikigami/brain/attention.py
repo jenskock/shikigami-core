@@ -137,6 +137,22 @@ class AttentionPolicy:
             self._kv.set_value(key, str(now))
             self._log.info("noticed a %s", label)
 
+    async def seek_company(self, name: str) -> bool:
+        """Lonely and ``name`` is here but quiet: start a little chat (phase 5 behaviour).
+
+        The usual gates apply (proactive on, not told quiet, idle, no recent turn, the gap
+        between proactive lines); the behaviour adds its own, longer cooldown.
+        """
+        why = self._why_not_speak()
+        if why is not None:
+            self._log.info("not seeking company: %s", why)
+            return False
+        return await self._say(
+            f"{name} is here but nobody has said anything for a while, and you would like "
+            "some company. Start a little chat in one short sentence: a friendly question "
+            "or a small observation. Don't say that you are lonely."
+        )
+
     def _why_not_speak(self) -> str | None:
         """None = may speak now; else the reason (for logs and the 'talking' case)."""
         if not self._cfg.proactive:

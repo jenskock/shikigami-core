@@ -313,6 +313,13 @@ class PicrawlerMotion(Motion):
         if self.body is not None:
             self.body.speech_level = level
 
+    def glance(self, yaw: float, pitch: float, hold_s: float = 1.5) -> bool:
+        """Look somewhere on purpose (deg); only while the body controller moves the body."""
+        if self.body is None or not self._body_live or self._clip or self._resting:
+            return False
+        self.body.glance(yaw, pitch, hold_s)
+        return True
+
     def gesture(self, name: str, intensity: float = 1.0) -> bool:
         """Only while the body controller moves the body (standing in the X, no clip)."""
         if self.body is None or not self._body_live or self._clip or self._resting:

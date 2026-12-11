@@ -55,7 +55,7 @@ put_box(-4, 4, -33, -28, 40, 48, CAMC)                  # camera lens (E 46 from
 
 # ---------- shell ----------
 occ = np.load("occ.npy")   # run: python picrawler_shell.py 0.5  first (grid must be 0.5 mm)
-sx0 = idx(-55.7, gx); sy0 = idx(-44, gy); sz0 = idx(-2, gz)
+_o = np.load("grid_origin.npy"); sx0 = idx(_o[0], gx); sy0 = idx(_o[1], gy); sz0 = idx(_o[2], gz)
 nx, ny, nz = occ.shape
 sub = L[sx0:sx0+nx, sy0:sy0+ny, sz0:sz0+nz]
 sub[occ[:sub.shape[0], :sub.shape[1], :sub.shape[2]]] = SHELL

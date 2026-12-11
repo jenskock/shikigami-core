@@ -88,6 +88,7 @@ PAGE = """<!doctype html>
 </div>
 <div id="panel">
   <div class="row"><span class="k">Mood</span><span class="v" id="ui-mood">—</span></div>
+  <div class="row"><span class="k">Activity</span><span class="v" id="ui-activity">—</span></div>
   <div class="row"><span class="k">Face</span><span class="v" id="ui-face">—</span></div>
   <div class="row"><span class="k">Motion</span><span class="v" id="ui-motion">—</span></div>
   <div class="row"><span class="k">Status</span><span class="v" id="ui-status">—</span></div>
@@ -113,7 +114,8 @@ PAGE = """<!doctype html>
       const s = await (await fetch("status.json")).json();
       view.textContent = s.in_view || "";
       const ui = s.ui || {};
-      for (const k of ["mood", "face", "motion", "status", "heard", "latency", "mic"])
+      for (const k of ["mood", "activity", "face", "motion", "status", "heard", "latency",
+                       "mic"])
         $("ui-" + k).textContent = ui[k] || "—";
       const b = s.battery_pct;
       $("bat").textContent = b == null ? "–" : `${b} % (${s.battery_v.toFixed(2)} V)`;

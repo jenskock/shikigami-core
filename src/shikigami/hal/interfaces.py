@@ -94,6 +94,11 @@ class Motion(abc.ABC):
         """Source of the robot's own voice loudness (0..1) for speech motion. Default: no-op."""
         return
 
+    def glance(self, yaw: float, pitch: float, hold_s: float = 1.5) -> bool:
+        """Look somewhere on purpose (deg: yaw > 0 left, pitch > 0 up), ahead of face
+        tracking for ``hold_s``. False = not available now. Default: not available."""
+        return False
+
     def gesture(self, name: str, intensity: float = 1.0) -> bool:
         """A short procedural body gesture (nod, tilt, perk, ...) on top of whatever the
         body does. False = not available now (no controller, not standing, unknown)."""

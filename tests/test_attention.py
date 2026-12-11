@@ -281,3 +281,16 @@ def test_notice_pets_off_only_reacts_with_eyes():
     w = World(notice_pets=False)
     _pet(w, "dog")
     assert w.notices == [] and w.emotes == ["happy"]
+
+
+def test_seeking_company_starts_a_chat_but_keeps_the_usual_gates():
+    w = World()
+    assert asyncio.run(w.policy.seek_company("Jens"))
+    assert "Jens is here" in w.notices[-1] and "Don't say that you are lonely" in w.notices[-1]
+    w.mono += 120  # past min_gap_s
+    w.policy.set_quiet(30)  # "sei mal still"
+    assert not asyncio.run(w.policy.seek_company("Jens"))
+    w.policy.set_quiet(0)
+    w.can = False  # busy, someone talking
+    assert not asyncio.run(w.policy.seek_company("Jens"))
+    assert len(w.notices) == 1

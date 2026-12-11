@@ -11,7 +11,7 @@ import numpy as np
 from scipy import ndimage
 
 RES = float(sys.argv[1]) if len(sys.argv) > 1 else 0.35
-X0, Y0, Z0 = -55.7, -44, -2            # must match the grid origin in picrawler_shell.py (-CAR_XL-3)
+X0, Y0, Z0 = np.load("grid_origin.npy")[:3]   # written by picrawler_shell.py
 
 occ = np.load("occ.npy")[:, :, ::-1]  # flip Z: layer 0 = original top = on the bed
 zs = (Z0 + np.arange(occ.shape[2]) * RES)[::-1]
@@ -36,8 +36,26 @@ def mesh_stats(v, f):
     t = v[f].astype(float)
     return int((c != 2).sum()), np.einsum('ij,ij->i', t[:, 0], np.cross(t[:, 1], t[:, 2])).sum() / 6
 
-nm, vol = mesh_stats(np.load("shell_verts.npy"), np.load("shell_faces.npy"))
+V, Fc = np.load("shell_verts.npy"), np.load("shell_faces.npy")
+nm, vol = mesh_stats(V, Fc)
 print("non-manifold edges:", nm)
+
+# overhangs: printed upside down, surfaces that face UP on the robot face DOWN on the printer.
+# Flag faces steeper than 45 deg from vertical (slicers call big ones "floating cantilever").
+t = V[Fc].astype(float); n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+area = np.linalg.norm(n, axis=1) / 2; n /= (2 * area[:, None] + 1e-12)
+ztop = V[:, 2].max()
+over = (n[:, 2] > np.cos(np.radians(45)) + 0.02) & (t[:, :, 2].max(1) < ztop - 0.3)   # not the face on the bed
+cen = t[over].mean(1)
+print("overhangs > 45 deg: %.0f mm2" % area[over].sum())
+if over.any():
+    cell = np.floor(cen / 5).astype(int)                 # group by 5 mm cells, list the biggest spots
+    keys, inv = np.unique(cell, axis=0, return_inverse=True)
+    acc = np.bincount(inv.ravel(), weights=area[over])
+    for k in np.argsort(-acc)[:5]:
+        if acc[k] < 4: break
+        c = (keys[k] + 0.5) * 5
+        print("  %5.0f mm2 around x %.0f  y %.0f  z %.0f" % (acc[k], *c))
 print("volume: %.1f cm3 (~%.0f g PLA)" % (vol / 1000, vol / 1000 * 1.24))
 
 # colour parts (each must be closed too) and how many layers need filament swaps

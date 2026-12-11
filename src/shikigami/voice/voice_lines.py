@@ -35,6 +35,7 @@ PHRASES: dict[str, tuple[str, ...]] = {
     "pet": ("Ooh!", "Oh, schau mal!"),
     "yawn": ("Uaaah…", "Hmmm… uaaah."),
     "pleased": ("Hehe.", "Mmh.", "Hihi."),  # petted (touch pads, later)
+    "waking": ("Hm?", "Oh… hallo.", "Mh… ja?"),  # woken from a doze
 }
 
 MANIFEST = "manifest.json"

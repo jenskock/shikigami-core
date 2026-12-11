@@ -11,6 +11,32 @@ Constraints agreed with the owner:
 - Sounds without words (chirps, trills) are wanted.
 - Servo noise is not a design constraint. If it gets annoying, the robot gets switched off.
 
+## Current status (2026-12-11, break)
+
+**Software: fine for now.** Phases 0–3 and 5 are built and run on the robot; phase 4
+waits for hardware. Phase 5 (behaviour selector) is built but not yet committed or
+watched on the robot (`make voice-lines` for the new "waking" lines first).
+
+**Shell (printed test fit): fine in general, but**
+
+- the holes don't fit (positions/sizes have to be measured again on the real parts);
+- there is **no opening for the on/off switch**: forgotten, must go in.
+
+**Microphone: the weakest part right now.** Kogane barely understands what is said.
+Most likely the servo noise of the continuous motion (breathing, gaze, nods) reaches
+the small USB mic, which sits right next to the servos and the body. Plan:
+
+- a new, better mic, most likely a **mic array with echo cancellation and sound
+  direction** (H2: ReSpeaker 4-mic / XVF3800). It also allows interrupting Kogane while
+  it talks and turning towards whoever speaks;
+- mounted **on top of the shell**, away from the leg servos and the speaker;
+- shell v8 gets the mount, together with the fixed holes and the switch opening (and
+  later the touch pads and the IMU of phase 4, and possibly a tilted camera);
+- until then, worth trying: less motion while listening (the listening posture already
+  holds the breathing; gaze and nods could pause too) and checking `sim.mic_gain`.
+
+Next after the break: measure the shell's holes and the switch, pick the mic, shell v8.
+
 ## Why V1 feels reactive
 
 1. **The body is still between commands.** Every move is a keyframe clip behind a lock
@@ -482,6 +508,39 @@ its own low view, told in the first person).
 
 **Phase 3 is done.** Still to watch on the robot: evening tiredness (from ~21:00) and
 "would like some company" after an hour alone; both are tuning, not new work.
+
+### Phase 4
+
+Deferred until the hardware is there (touch pads MPR121, IMU BNO085). Both are I2C:
+check the Robot HAT's free GPIO for a second bus before ordering, and plan their place
+in shell v8.
+
+### Phase 5 status
+
+Built and tested in unit tests and the sim (`behaviour:` in `config/default.yaml`):
+
+- `brain/behaviour.py` picks one activity twice a second from the situation and the
+  inner state:
+  - **engaged**: someone talks (or did in the last 30 s); nothing extra.
+  - **dozing**: energy under 0.35 and 5 min without a conversation (with someone
+    there only when even more tired). Posture "dozing" (sunk down, head low, slow deep
+    breathing), sleepy face. A face, a pet, a touch or a voice wakes it: posture back,
+    a perk, and "Hm?" / "Oh… hallo." (new voice lines, `waking`). It also wakes by
+    itself when rested (morning).
+  - **seeking**: someone it knows is there, `social` over 0.6 and 2 min quiet: the
+    LLM starts a little chat (`AttentionPolicy.seek_company`, with all the usual gates
+    and "don't say you're lonely"); at most every 20 min.
+  - **watching**: someone or a pet in view; tracking follows, with a glance aside every
+    15–35 s.
+  - **looking around**: nobody there; a glance every 4–10 s, mostly upwards (where
+    faces are from the floor), more often when bored, less when tired.
+- The body's new `glance` wins over face tracking for its hold time, then tracking
+  and the drift back take over. The eyes lead every glance.
+- Start-up counts as the last conversation for dozing and seeking (no dozing off right
+  after boot), not for "engaged".
+- The web page shows the activity in a new row.
+
+Next: `make voice-lines` (the new "waking" lines), then watch it on the robot.
 
 ## Risks
 
