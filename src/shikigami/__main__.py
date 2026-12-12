@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import signal
 import sys
 
 from .app.bus import NOT_PERSISTED, EventBus
@@ -114,6 +115,10 @@ def main(argv: list[str] | None = None) -> int:
     app = build_app(cfg, log)
 
     async def run() -> None:
+        # systemctl stop / restart sends SIGTERM; without a handler Python dies on the
+        # spot and app.stop() never lowers the robot before its servos let go.
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, app.request_stop)
         await app.start()
         try:
             if args.text is not None:

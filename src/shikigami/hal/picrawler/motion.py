@@ -566,6 +566,21 @@ class PicrawlerMotion(Motion):
         except Exception as exc:  # pragma: no cover - Pi hardware
             self._log.warning("could not release the servos: %s", exc)
 
+    @property
+    def resting(self) -> bool:
+        return self._resting
+
+    def assume_rest_pose(self) -> None:
+        """Tell the library the body lies in the rest pose, without moving a servo.
+
+        The service rests the body before it exits, so at start-up the robot lies there
+        limp; the first move then starts from this pose instead of snapping from 0°.
+        """
+        frame = gaits.x_frame(self._rest_z)
+        self._c.servo_positions = self._joint_angles(frame)
+        self._c.current_coord = [list(c) for c in frame]
+        self._c.coord_temp = [list(c) for c in frame]
+
     def wake(self) -> None:
         """Allow moves again after rest() (the power-off did not happen)."""
         self._resting = False

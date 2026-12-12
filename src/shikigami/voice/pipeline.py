@@ -898,23 +898,37 @@ class VoiceSession(ToolHooks):
         if self._cfg.voice.transport == "fake":
             fake = FakeAudioTransport(output_rate=self._cfg.sim.sample_rate)
             return fake, fake.output_rate
-        try:
-            live = SounddeviceTransport(
+
+        def open_live(audio_in: bool) -> SounddeviceTransport:
+            return SounddeviceTransport(
                 mic_device=self._cfg.sim.mic_device,
                 speaker_device=self._cfg.sim.speaker_device,
                 pipeline_rate=self._cfg.sim.sample_rate,
                 gain=self._cfg.sim.mic_gain,
                 mute=self._mute,
                 on_level=self._on_level,
-                audio_in=self._audio_in,
+                audio_in=audio_in,
                 audio_out=audio_out,
                 log=self._log,
                 echo_guard=self._cfg.voice.echo_guard,
                 echo_tail_secs=self._cfg.voice.echo_tail_secs,
                 speaker_volume=self._cfg.sim.speaker_volume,
             )
+
+        try:
+            live = open_live(self._audio_in)
             return live, live.output_rate
         except Exception as exc:
+            if self._audio_in and audio_out:
+                # A missing mic must not take the speaker down with it.
+                try:
+                    live = open_live(False)
+                except Exception:
+                    pass
+                else:
+                    self._log.warning("no usable mic (%s) — speaker only, typed input", exc)
+                    self._audio_in = False
+                    return live, live.output_rate
             self._log.warning(
                 "sounddevice unavailable (%s) — continuing without a mic or speaker",
                 exc,

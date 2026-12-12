@@ -51,6 +51,29 @@ ROBOT_HAT_BUS = 1  # robot_hat's I2C bus (servos, ADC)
 
 # BCM pins; adjust for your wiring
 DEFAULT_PINS = SoftPicrawler.PIN_LIST
+_REST_ON_STOP_S = 20.0  # systemd waits 90 s before it kills the service
+
+
+def _open_picrawler() -> Any:  # pragma: no cover - Pi hardware
+    """SunFounder's Picrawler without its start-up snap.
+
+    ``robot_hat.Robot.__init__`` drives every servo to 0° at full speed, one after the
+    other; from the floor that jerks the body up. With an empty ``init_order`` no servo
+    is written: they stay limp until the first (interpolated) move.
+    """
+    if Picrawler is None:
+        raise ImportError("picrawler")
+    from robot_hat import Robot  # type: ignore
+
+    class _NoSnapRobot(Robot):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            kwargs["init_order"] = []
+            super().__init__(*args, **kwargs)
+
+    class _Crawler(Picrawler, _NoSnapRobot):  # MRO: Picrawler -> _NoSnapRobot -> Robot
+        pass
+
+    return _Crawler(DEFAULT_PINS)
 
 
 class PicrawlerExpression(Expression):
@@ -218,6 +241,7 @@ class PicrawlerHAL(HAL):
     """Real Picrawler on Pi; SoftPicrawler + sim chrome when libs are missing."""
 
     _stand_on_start = False
+    _rest_on_stop = False
     _sensor_readers: list[UltrasonicReader | BatteryMonitor | PowerGuard] = []
     power: PowerGuard | None = None
     _body_motion: PicrawlerMotion | None = None  # runs the body thread (V2 body controller)
@@ -271,9 +295,8 @@ class PicrawlerHAL(HAL):
             )
             return
 
-        assert Picrawler is not None
         try:
-            crawler = Picrawler(DEFAULT_PINS)
+            crawler = _open_picrawler()
         except Exception as exc:  # pragma: no cover - Pi hardware
             raise BackendUnavailable(f"{INSTALL_HINT} ({exc})") from exc
         limit_coxa(crawler, cfg.body.coxa_inward_limit_deg)  # keeps the rear leg off the mic arm
@@ -295,7 +318,9 @@ class PicrawlerHAL(HAL):
             power=self.power,
             body=body_settings(cfg, camera_on_body=True),
         )
+        motion.assume_rest_pose()  # where stop() left the body; stand() rises from there
         self._body_motion = motion
+        self._rest_on_stop = True
         super().__init__(
             backend="picrawler",
             motion=motion,
@@ -307,7 +332,7 @@ class PicrawlerHAL(HAL):
         self._sensor_readers = [
             r for r in (sensors.ultrasonic, sensors.battery, self.power) if r is not None
         ]
-        # Picrawler() leaves every servo at 0°, which looks switched off.
+        # The servos start limp in the rest pose; stand up from there.
         self._stand_on_start = True
         self._log = log
 
@@ -324,8 +349,16 @@ class PicrawlerHAL(HAL):
             self._body_motion.start_body()  # after standing: the body moves only from the X
 
     async def stop(self) -> None:
-        if self._body_motion is not None:
-            self._body_motion.stop_body()
+        motion = self._body_motion
+        if self._rest_on_stop and motion is not None and not motion.resting:
+            # Lower the body slowly before the servos let go; otherwise it stays up
+            # until the next start resets the servo board, and then drops.
+            try:
+                await asyncio.wait_for(motion.rest(), _REST_ON_STOP_S)
+            except Exception as exc:  # pragma: no cover - Pi hardware
+                self._log.warning("could not rest before stopping: %s", exc)
+        if motion is not None:
+            motion.stop_body()
         for reader in self._sensor_readers:
             await asyncio.to_thread(reader.stop)
         await super().stop()
