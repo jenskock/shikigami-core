@@ -47,6 +47,12 @@ standoff), corner chamfer 12 → 6 mm (Pi/HAT corners on the right), clearance c
 `python picrawler_shell.py 0.35 --test` builds `picrawler_shell_test.stl`: one colour, 1.2 mm walls thinned from the outside
 (inner fit identical), big windows, ~39 g instead of ~79 g. Use it until all measurements are confirmed.
 
+**Mic arm (12 Dec):** the mic next to the servos picked up too much noise. `mic_arm.py` builds `mic_arm.stl`, a separate part:
+a 22 × 24 mm pad stuck onto the roof (double-sided mounting tape), left of the top vents, with an arm reaching `OUT` = 35 mm past
+the left wall and an upright C-clip (bore 4.8 mm for the 5 mm cable, `GRIP`). The 15 cm extension comes out of the side window,
+is bent straight up and snapped into the clip right below its socket, so socket + mic stand up like an antenna.
+Prints flat (underside on the bed), no supports. **EST, check:** `OUT` (from a photo) and that the front-left leg clears arm and cable.
+
 ## Files
 - `picrawler_shell.py`: the whole model. Signed distance fields on a voxel grid, then marching cubes, then binary STL.
   All dimensions are parameters at the top. `python picrawler_shell.py 0.35` builds the final model,
