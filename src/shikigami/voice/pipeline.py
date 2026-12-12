@@ -58,6 +58,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from ..brain.actions import Action, SayAction
 from ..brain.agent import Brain
+from ..brain.prompts import format_earlier_turns
 from ..config import REPO_ROOT, Config
 from ..memory.store import MemoryStore
 from .barge_in import MotionAwareVADUserTurnStartStrategy
@@ -494,6 +495,7 @@ class VoiceSession(ToolHooks):
         self._on_ui = on_ui
         self._on_heard = on_heard
         self._on_phase = on_phase
+        self._earlier = ""  # the conversation before the last restart (system prompt)
         self._phase = "idle"
         self.vision_tool = vision_tool
         self.vision_tools = vision_tools  # empty = all
@@ -636,7 +638,7 @@ class VoiceSession(ToolHooks):
 
     def prepare_context(self, context: LLMContext) -> None:
         messages = context.messages
-        content = self._brain.system_content(self._state(), self._events())
+        content = self._brain.system_content(self._state(), self._events(), self._earlier)
         if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
             messages[0]["content"] = content
         else:
@@ -779,7 +781,19 @@ class VoiceSession(ToolHooks):
         self.finish_turn()
         return result.reply
 
+    def _load_earlier(self) -> str:
+        """The last turns before this start; later ones are in the live context anyway."""
+        m = self._cfg.memory
+        if m.history_turns <= 0:
+            return ""
+        since = time.time() - m.history_max_age_h * 3600
+        turns = self._memory.recent_turns(m.history_turns, since)
+        if turns:
+            self._log.info("earlier conversation: %d turns back in the prompt", len(turns))
+        return format_earlier_turns(turns)
+
     async def _start_pipeline(self) -> None:
+        self._earlier = self._load_earlier()
         self._http = aiohttp.ClientSession()
         tts = (
             self._tts_override
@@ -812,7 +826,9 @@ class VoiceSession(ToolHooks):
             messages=[
                 {
                     "role": "system",
-                    "content": self._brain.system_content(self._state(), self._events()),
+                    "content": self._brain.system_content(
+                        self._state(), self._events(), self._earlier
+                    ),
                 }
             ],
             tools=build_tool_schemas(self),

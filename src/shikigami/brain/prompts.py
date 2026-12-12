@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 from ..memory.store import Event, Fact
 from ..personality.loader import Personality
@@ -158,10 +159,49 @@ You have two ways to know what is in front of you.
   themselves, or just want you quiet."""
 
 
+_SPOKE_UP = "(Nobody said this. You noticed it yourself: "
+
+
+def format_earlier_turns(turns: list[Event], max_chars: int = 300) -> str:
+    """The conversation before the last restart, for the system prompt ("" when none)."""
+    lines: list[str] = []
+    for turn in turns:
+        said = str(turn.payload.get("input") or "").strip()
+        reply = str(turn.payload.get("reply") or "").strip()
+        if not said and not reply:
+            continue
+        stamp = datetime.fromtimestamp(turn.ts).strftime("%a %H:%M")
+        if said.startswith(_SPOKE_UP):
+            said = "(you spoke up on your own: " + said[len(_SPOKE_UP) :].rstrip(")") + ")"
+        else:
+            said = "Human: " + _clip(said, max_chars)
+        lines.append(f"[{stamp}] {said}")
+        if reply:
+            lines.append(f"[{stamp}] You: {_clip(reply, max_chars)}")
+    if not lines:
+        return ""
+    return (
+        "## Earlier conversation\n"
+        "What was said before you were last switched off (oldest first). It is the past:\n"
+        "pick it up when it fits, e.g. when asked whether you remember, but don't repeat\n"
+        "it or greet as if it had just happened.\n" + "\n".join(lines)
+    )
+
+
+def _clip(text: str, n: int) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
 def build_situation(events: list[Event], state: dict) -> str:
-    """State and recent events for the live system message. The user text stays a user message."""
+    """State and recent events for the live system message. The user text stays a user message.
+
+    Turns are left out: this session's are in the chat itself, earlier ones in their
+    own section.
+    """
     lines = [f"state: {json.dumps(state, default=str)}"]
     for event in events:
+        if event.kind == "turn":
+            continue
         lines.append(f"event: {event.kind} {json.dumps(event.payload, default=str)}")
     return "\n".join(lines)
 

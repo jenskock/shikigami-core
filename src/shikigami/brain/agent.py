@@ -79,15 +79,15 @@ class Brain:
         except Exception as exc:
             self._log.warning("llm warmup failed: %s", exc)
 
-    def system_content(self, state: dict, events: list) -> str:
-        """System message for a live turn: personality, mood, facts, and the situation."""
+    def system_content(self, state: dict, events: list, earlier: str = "") -> str:
+        """System message for a live turn: personality, mood, facts, earlier talk, situation."""
         memory = format_memory(self._memory.facts(), state.get("people_in_view"))
         mood = str(state.get("mood", "neutral"))
-        return (
-            build_system_prompt(self._personality, mood, memory)
-            + "\n\n"
-            + build_situation(events, state)
-        )
+        parts = [build_system_prompt(self._personality, mood, memory)]
+        if earlier:
+            parts.append(earlier)
+        parts.append(build_situation(events, state))
+        return "\n\n".join(parts)
 
     def build_messages(self, user_text: str, events: list, state: dict) -> list[dict[str, str]]:
         memory = format_memory(self._memory.facts(), state.get("people_in_view"))

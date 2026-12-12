@@ -272,6 +272,10 @@ class BehaviourConfig(BaseModel):
 
 class MemoryConfig(BaseModel):
     path: str = "data/memory.sqlite3"
+    # After a restart the LLM gets the last turns before it, so it can pick up the
+    # conversation (in the system prompt, marked as earlier). 0 = off.
+    history_turns: int = Field(default=12, ge=0, le=50)
+    history_max_age_h: float = Field(default=48.0, gt=0.0)
 
 
 class PersonalityRef(BaseModel):

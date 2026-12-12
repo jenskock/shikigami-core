@@ -138,6 +138,15 @@ class MemoryStore:
         ).fetchall()
         return [Event(r["ts"], r["kind"], json.loads(r["payload"])) for r in reversed(rows)]
 
+    def recent_turns(self, n: int, since: float = 0.0) -> list[Event]:
+        """The last ``n`` conversation turns (event ``turn``) after ``since``, oldest first."""
+        rows = self._db.execute(
+            "SELECT ts, kind, payload FROM events WHERE kind = 'turn' AND ts >= ? "
+            "ORDER BY id DESC LIMIT ?",
+            (since, n),
+        ).fetchall()
+        return [Event(r["ts"], r["kind"], json.loads(r["payload"])) for r in reversed(rows)]
+
     def set_mood(self, mood: str) -> None:
         self._db.execute(
             "INSERT INTO kv(key, value, updated_at) VALUES('mood', ?, ?) "

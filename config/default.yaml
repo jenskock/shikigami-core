@@ -250,6 +250,8 @@ behaviour:
 
 memory:
   path: "data/memory.sqlite3"
+  history_turns: 12 # after a restart: the last turns before it go into the prompt; 0 = off
+  history_max_age_h: 48 # ...but none older than this
 
 personality:
   path: "config/personality.yaml"
