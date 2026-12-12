@@ -27,6 +27,8 @@ stt:
   language: "de" # a hint only: unclear audio can still come back as English sound-alikes
   timeout_s: 30
   enabled: true # mic on by default for `uv run sim`; --text-input to type instead
+  streaming: true # elevenlabs: realtime websocket; false = one upload per turn (scribe_v2)
+  keyterms: ["Kogane"] # elevenlabs: words to favour, e.g. names
 
 tts:
   # piper-http keeps the GPL Piper binary out of this process. OpenAI/Requesty is optional.
@@ -81,6 +83,7 @@ sim:
   speaker_device: null # null = prefer MacBook speakers (avoids silent external DACs like D10s)
   speaker_volume: 1.0 # 0..1 software playback volume
   mic_gain: 8.0 # software gain on capture (MacBook speech is often only peak ~150–400)
+  mic_highpass_hz: 100 # cuts rumble below speech (on the robot: most of the servo noise); 0 = off
   sample_rate: 16000 # WAV/STT rate; capture uses the device's native rate (often 48 kHz)
   input: "mic" # text | mic
 

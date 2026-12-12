@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "default.yaml"
 ELEVENLABS_STT_MODEL = "scribe_v3_live"
+ELEVENLABS_STT_FILE_MODEL = "scribe_v2"  # stt.streaming: false (one upload per turn)
 ELEVENLABS_TTS_MODEL = "eleven_flash_v2_5"  # lowest-latency ElevenLabs model, speaks German
 ELEVENLABS_TTS_VOICE = "EXAVITQu4vr4xnSDxMaL"  # premade "Sarah"; override with ELEVENLABS_VOICE_ID
 
@@ -37,6 +38,11 @@ class STTConfig(BaseModel):
     language: str = ""  # optional ISO-639-1 or name (German/de); empty = auto-detect
     timeout_s: float = 30.0
     enabled: bool = True
+    # elevenlabs only. true = Scribe realtime (websocket, text while you speak);
+    # false = upload each turn when it ends (scribe_v2): a little slower, but on the
+    # robot's noisy mic it got clearly more sentences right.
+    streaming: bool = True
+    keyterms: list[str] = Field(default_factory=list)  # elevenlabs: words to favour (names)
 
 
 TTSProvider = Literal["openai", "elevenlabs", "piper", "piper-http", "none"]
@@ -53,6 +59,9 @@ class VoiceConfig(BaseModel):
     echo_tail_secs: float = 0.3  # plus device latency
     transport: VoiceTransport = "sounddevice"
     ready_chime: bool = True  # a short chime once the robot is up and listening
+    # Save every heard turn as a WAV (what the STT got), for judging the mic; "" = off.
+    # Relative paths are under the repo root. Keeps the newest 200 files.
+    turn_audio_dir: str = ""
 
 
 class TTSConfig(BaseModel):
@@ -85,6 +94,7 @@ class SimConfig(BaseModel):
     speaker_device: int | None = None  # null = prefer MacBook speakers over external DACs
     speaker_volume: float = 1.0  # 0..1; lower draws less amp current on the Pi
     mic_gain: float = 8.0  # MacBook mics peak around 200
+    mic_highpass_hz: float = 100.0  # cuts servo rumble below speech; 0 = off
     sample_rate: int = 16000  # STT rate; capture uses the device rate
     input: str = "mic"  # text | mic
 
@@ -392,6 +402,8 @@ def load_config(path: str | Path | None = None) -> Config:
             cfg.stt.api_key = v
         if cfg.stt.model.startswith(("mistral/", "whisper", "Systran/")) or not cfg.stt.model:
             cfg.stt.model = ELEVENLABS_STT_MODEL
+        if not cfg.stt.streaming and cfg.stt.model.endswith(("_live", "_realtime")):
+            cfg.stt.model = ELEVENLABS_STT_FILE_MODEL
     else:
         if v := _env("STT_API_KEY", "SHIKIGAMI_API_KEY", "OPENAI_API_KEY"):
             cfg.stt.api_key = v

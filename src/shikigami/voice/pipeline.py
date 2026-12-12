@@ -7,6 +7,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 
 import aiohttp
 from openai import BadRequestError, DefaultAsyncHttpxClient
@@ -34,7 +35,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService
+from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService, ElevenLabsSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAISTTService
@@ -57,7 +58,7 @@ from pipecat.workers.runner import WorkerRunner
 
 from ..brain.actions import Action, SayAction
 from ..brain.agent import Brain
-from ..config import Config
+from ..config import REPO_ROOT, Config
 from ..memory.store import MemoryStore
 from .barge_in import MotionAwareVADUserTurnStartStrategy
 from .chime import ready_chime
@@ -66,6 +67,7 @@ from .openai_compat_tts import FreeTextVoiceOpenAITTSService
 from .piper_http import PiperHttpTTSService
 from .tools import ToolHooks, build_tool_schemas
 from .transport import FakeAudioTransport, SounddeviceTransport
+from .turn_audio import TurnAudioRecorder
 
 _LANG_ALIASES = {
     "german": "de",
@@ -252,18 +254,36 @@ def _http_client(timeout_s: float) -> DefaultAsyncHttpxClient:
     return DefaultAsyncHttpxClient(timeout=OpenAITimeout(timeout_s))
 
 
-def build_stt(cfg: Config) -> FrameProcessor:
-    """Speech-to-text for the mic: OpenAI-compatible upload, or ElevenLabs Scribe streaming."""
+def build_stt(cfg: Config, session: aiohttp.ClientSession | None = None) -> FrameProcessor:
+    """Speech-to-text for the mic: OpenAI-compatible upload, or ElevenLabs Scribe.
+
+    ElevenLabs streams (realtime websocket) or, with ``stt.streaming: false``, uploads
+    each turn when it ends; that needs ``session``.
+    """
     stt = cfg.stt
     if stt.provider == "elevenlabs":
         if not stt.api_key:
             raise ValueError("stt.provider=elevenlabs needs ELEVENLABS_API_KEY (or STT_API_KEY)")
         language = stt_language(stt.language).value if stt.language else None
+        keyterms = list(stt.keyterms) or None
+        if not stt.streaming:
+            if session is None:
+                raise ValueError("stt.streaming=false needs an aiohttp session")
+            return ElevenLabsSTTService(
+                api_key=stt.api_key,
+                aiohttp_session=session,
+                base_url=stt.base_url or "https://api.elevenlabs.io",
+                settings=ElevenLabsSTTService.Settings(
+                    model=stt.model, language=language, keyterms=keyterms
+                ),
+            )
         # Manual commit: Silero/Smart Turn end the turn, Scribe transcribes as audio streams.
         return ElevenLabsRealtimeSTTService(
             api_key=stt.api_key,
             base_url=stt.base_url or "api.elevenlabs.io",
-            settings=ElevenLabsRealtimeSTTService.Settings(model=stt.model, language=language),
+            settings=ElevenLabsRealtimeSTTService.Settings(
+                model=stt.model, language=language, keyterms=keyterms
+            ),
         )
     return OpenAISTTService(
         api_key=stt.api_key or "not-needed",
@@ -807,9 +827,13 @@ class VoiceSession(ToolHooks):
             ),
         )
 
+        recorder = self._turn_recorder()
+
         @pair.user().event_handler("on_user_turn_started")
         async def _listening(_aggregator, _strategy) -> None:
             self._user_speaking = True
+            if recorder is not None:
+                recorder.turn_started()
             if self.idle:
                 self._ui(status="listening")
 
@@ -817,6 +841,10 @@ class VoiceSession(ToolHooks):
         async def _heard(_aggregator, _strategy, message) -> None:
             self._user_speaking = False
             text = (message.content or "").strip()
+            if recorder is not None:
+                path = recorder.turn_stopped(text)
+                if path is not None:
+                    self._log.info("turn audio: %s", path)
             if text:
                 self._log.info("heard: %s", text)
                 self._ui(last_heard=text, status="thinking")
@@ -837,6 +865,8 @@ class VoiceSession(ToolHooks):
         llm_turn = LlmTurnProcessor(self)
         speak = SpeakVisualProcessor(self, self._expression)
         processors: list[FrameProcessor] = [transport.input()]
+        if recorder is not None:
+            processors.append(recorder)
         if stt is not None:
             processors.append(stt)
         processors.append(pair.user())
@@ -891,6 +921,13 @@ class VoiceSession(ToolHooks):
                 "Without headphones the robot will hear and answer itself."
             )
 
+    def _turn_recorder(self) -> TurnAudioRecorder | None:
+        folder = self._cfg.voice.turn_audio_dir
+        if not folder or not self._audio_in:
+            return None
+        path = Path(folder)
+        return TurnAudioRecorder(path if path.is_absolute() else REPO_ROOT / path)
+
     def _open_transport(self, audio_out: bool) -> tuple[BaseTransport, int]:
         if self._transport_override is not None:
             rate = getattr(self._transport_override, "output_rate", self._cfg.sim.sample_rate)
@@ -913,6 +950,7 @@ class VoiceSession(ToolHooks):
                 echo_guard=self._cfg.voice.echo_guard,
                 echo_tail_secs=self._cfg.voice.echo_tail_secs,
                 speaker_volume=self._cfg.sim.speaker_volume,
+                highpass_hz=self._cfg.sim.mic_highpass_hz,
             )
 
         try:
@@ -938,7 +976,7 @@ class VoiceSession(ToolHooks):
             return fake, fake.output_rate
 
     def _build_stt(self) -> FrameProcessor:
-        return build_stt(self._cfg)
+        return build_stt(self._cfg, session=self._http)
 
     def _check_done(self) -> None:
         if not self._llm_done or self._tools > 0 or self._followup_pending:

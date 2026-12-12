@@ -5,6 +5,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import aiohttp
 import numpy as np
 import pytest
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
@@ -689,6 +690,57 @@ def test_build_stt_elevenlabs():
     assert isinstance(stt, ElevenLabsRealtimeSTTService)
     assert stt._settings.model == "scribe_v3_live"
     assert stt._settings.language == "deu"  # Pipecat maps to ISO-639-3
+
+
+def test_build_stt_elevenlabs_file_upload_with_keyterms():
+    from pipecat.services.elevenlabs.stt import ElevenLabsSTTService
+
+    from shikigami.config import ELEVENLABS_STT_FILE_MODEL
+    from shikigami.voice.pipeline import build_stt
+
+    cfg = Config()
+    cfg.stt.provider = "elevenlabs"
+    cfg.stt.api_key = "el-key"
+    cfg.stt.model = ELEVENLABS_STT_FILE_MODEL
+    cfg.stt.streaming = False
+    cfg.stt.keyterms = ["Kogane"]
+    with pytest.raises(ValueError):
+        build_stt(cfg)  # the upload needs an HTTP session
+
+    async def build():
+        async with aiohttp.ClientSession() as session:
+            return build_stt(cfg, session=session)
+
+    stt = asyncio.run(build())
+    assert isinstance(stt, ElevenLabsSTTService)
+    assert stt._settings.model == "scribe_v2"
+    assert stt._settings.keyterms == ["Kogane"]
+
+
+def test_streaming_off_swaps_the_live_model(monkeypatch, tmp_path):
+    cfg_file = tmp_path / "c.yaml"
+    cfg_file.write_text("stt:\n  provider: elevenlabs\n  streaming: false\n")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "el-key")
+    monkeypatch.delenv("STT_MODEL", raising=False)
+    monkeypatch.delenv("STT_PROVIDER", raising=False)
+    cfg = load_config(cfg_file)
+    assert cfg.stt.model == "scribe_v2"
+
+
+def test_highpass_removes_rumble_keeps_speech():
+    from shikigami.voice.transport import HighPass
+
+    rate = 16000
+    t = np.arange(rate) / rate
+
+    def through(freq: float) -> float:
+        hp = HighPass(100.0, rate)
+        x = (8000 * np.sin(2 * np.pi * freq * t)).astype(np.int16)
+        y = np.concatenate([hp(x[i : i + 320]) for i in range(0, rate, 320)])  # in blocks
+        return float(np.std(y[rate // 2 :]) / np.std(x[rate // 2 :]))
+
+    assert through(30) < 0.12  # servo rumble
+    assert through(1000) > 0.97  # speech
 
 
 def test_build_stt_elevenlabs_needs_key():

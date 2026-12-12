@@ -14,6 +14,14 @@ sim:
   # current, but at 0.5 the servos drowned out speech during gestures.
   speaker_volume: 1.0
 
+voice:
+  turn_audio_dir: data/turns # every heard turn as a WAV, to judge the mic; "" = off
+
+stt:
+  # With servo noise on the mic, Scribe realtime misheard about every other sentence
+  # (even "dich" as "nicht"); scribe_v2 on the same recordings got most of them right.
+  streaming: false
+
 camera:
   flip: both # camera board is mounted upside down in the shell -> rotate 180°
 

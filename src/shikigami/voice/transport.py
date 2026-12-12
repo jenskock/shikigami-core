@@ -55,6 +55,34 @@ _PLAYOUT_SECS = 0.12
 _SPEECH_FULL_RMS = 6000.0  # int16 RMS that counts as "loud" speech (level 1.0)
 
 
+class HighPass:
+    """2nd-order Butterworth high-pass for int16 blocks, state kept across blocks.
+
+    On the robot over 90 % of the mic's noise is servo rumble below 150 Hz; speech
+    hardly has anything below 100 Hz, so this takes the rumble out before VAD and STT.
+    """
+
+    def __init__(self, cutoff_hz: float, rate: int) -> None:
+        w = np.tan(np.pi * cutoff_hz / rate)
+        k = 1.0 / (1.0 + np.sqrt(2.0) * w + w * w)
+        self._b = (k, -2.0 * k, k)
+        self._a = (2.0 * (w * w - 1.0) * k, (1.0 - np.sqrt(2.0) * w + w * w) * k)
+        self._z = [0.0, 0.0]  # transposed direct form II
+
+    def __call__(self, pcm: np.ndarray) -> np.ndarray:
+        b0, b1, b2 = self._b
+        a1, a2 = self._a
+        z1, z2 = self._z
+        out = np.empty(pcm.size, dtype=np.float64)
+        for i, x in enumerate(pcm.astype(np.float64).tolist()):
+            y = b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            out[i] = y
+        self._z = [z1, z2]
+        return np.clip(out, -32768, 32767).astype(np.int16)
+
+
 def speech_level(samples) -> float:
     """Loudness of an int16 block, 0..1 (RMS against loud speech)."""
     if not len(samples):
@@ -231,11 +259,14 @@ class _SoundInput(BaseInputTransport):
         on_level,
         log: logging.Logger,
         speaker: SpeakerActivity | None = None,
+        highpass_hz: float = 0.0,
     ) -> None:
         super().__init__(params)
         self._device = device
         self._native_rate = native_rate
         self._gain = gain
+        rate = params.audio_in_sample_rate or 16000
+        self._highpass = HighPass(highpass_hz, rate) if highpass_hz > 0 else None
         self._mute = mute
         self._on_level = on_level
         self._log = log
@@ -255,6 +286,8 @@ class _SoundInput(BaseInputTransport):
         pcm = _resample_int16(samples, self._native_rate, pipeline_rate, np)
         if pcm.size == 0:
             return pcm, 0.0
+        if self._highpass is not None:
+            pcm = self._highpass(pcm)
         if self._speaker is not None and self._speaker.audible:
             return np.zeros_like(pcm), 0.0
         rms = float(np.sqrt(np.mean(pcm.astype(np.float32) ** 2)))
@@ -434,9 +467,11 @@ class SounddeviceTransport(BaseTransport):
         echo_guard: bool = True,
         echo_tail_secs: float = 0.3,
         speaker_volume: float = 1.0,
+        highpass_hz: float = 0.0,
     ) -> None:
         super().__init__()
         self._speaker_volume = speaker_volume
+        self._highpass_hz = highpass_hz
         self._log = log or logging.getLogger("shikigami.voice.audio")
         sd = _require_sounddevice()
         self._in_index = resolve_input_device(sd, mic_device) if audio_in else 0
@@ -473,6 +508,7 @@ class SounddeviceTransport(BaseTransport):
                 on_level=self._on_level,
                 log=self._log,
                 speaker=self.speaker if self.echo_guard else None,
+                highpass_hz=self._highpass_hz,
             )
         return self._input
 
