@@ -51,7 +51,9 @@ standoff), corner chamfer 12 → 6 mm (Pi/HAT corners on the right), clearance c
 a 22 × 24 mm pad stuck onto the roof (double-sided mounting tape), left of the top vents, with an arm reaching `OUT` = 35 mm past
 the left wall and an upright C-clip (bore 4.8 mm for the 5 mm cable, `GRIP`). The 15 cm extension comes out of the side window,
 is bent straight up and snapped into the clip right below its socket, so socket + mic stand up like an antenna.
-Prints flat (underside on the bed), no supports. **EST, check:** `OUT` (from a photo) and that the front-left leg clears arm and cable.
+Prints flat (underside on the bed), no supports. **EST, check:** `OUT` (from a photo) and that the legs clear arm and cable.
+The rear leg on that side comes closest when its hip swings forward towards the middle of the side, so the software caps that
+swing for all four legs at 48° (`body.coxa_inward_limit_deg`, servo max 60°; walking uses up to 46°, so the gaits are unchanged).
 
 ## Files
 - `picrawler_shell.py`: the whole model. Signed distance fields on a voxel grid, then marching cubes, then binary STL.

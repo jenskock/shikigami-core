@@ -28,7 +28,7 @@ from .i2c_bus import BusArbiter
 from .motion import PicrawlerMotion
 from .oled import OledExpression, Sh1106, open_i2c
 from .power import PowerGuard, pi_undervoltage
-from .soft import SoftPicrawler
+from .soft import SoftPicrawler, limit_coxa
 from .ultrasonic import UltrasonicReader, robot_hat_reader
 
 try:
@@ -228,6 +228,7 @@ class PicrawlerHAL(HAL):
         if soft:
             log.info("SunFounder picrawler not installed — using SoftPicrawler")
             crawler: Any = SoftPicrawler(DEFAULT_PINS, realtime=True)
+            limit_coxa(crawler, cfg.body.coxa_inward_limit_deg)
             crawler.display_hz = 30.0
             eyes_cfg = EyesConfig.from_mapping(cfg.eyes.model_dump()).apply_personality()
             self.state = SimState(backend="picrawler")
@@ -275,6 +276,7 @@ class PicrawlerHAL(HAL):
             crawler = Picrawler(DEFAULT_PINS)
         except Exception as exc:  # pragma: no cover - Pi hardware
             raise BackendUnavailable(f"{INSTALL_HINT} ({exc})") from exc
+        limit_coxa(crawler, cfg.body.coxa_inward_limit_deg)  # keeps the rear leg off the mic arm
 
         # one owner for bus 1: servo frames and battery reads whole, the OLED in the gaps
         bus = BusArbiter()

@@ -10,7 +10,7 @@ from shikigami.config import load_config
 from shikigami.hal import create_hal
 from shikigami.hal.picrawler.backend import PicrawlerHAL
 from shikigami.hal.picrawler.motion import PicrawlerMotion, hal_speed_to_sdk
-from shikigami.hal.picrawler.soft import SERVO_LABELS, SoftPicrawler
+from shikigami.hal.picrawler.soft import SERVO_LABELS, SoftPicrawler, limit_coxa
 from shikigami.hal.sim.state import SimState
 
 
@@ -162,3 +162,38 @@ def test_move_tool_schema_includes_named_actions():
     enum = move["function"]["parameters"]["properties"]["motion"]["enum"]
     for name in ("dance", "wave", "push_up", "walk", "stand"):
         assert name in enum
+
+
+def test_coxa_limit_stops_legs_swinging_inwards():
+    c = SoftPicrawler()
+    limit_coxa(c, 48.0)
+    flag, angles = c.limit_angle([0.0, 30.0, 58.0])
+    assert flag and angles == [0.0, 30.0, 48.0]
+    # away from the middle of the side: only the servo range applies
+    flag, angles = c.limit_angle([0.0, 30.0, -55.0])
+    assert not flag and angles[2] == -55.0
+    # every foot pointing towards the middle of its side (local y < 0): coxa ~ +72 -> 48
+    c.do_step([[40.0, -30.0, -40.0]] * 4, 80)
+    assert all(a == 48.0 for a in c.current_step_all_leg_angle()[2::3])
+    assert all(c.clamped)
+
+
+def test_coxa_limit_keeps_built_in_moves_unclamped():
+    from shikigami.hal.picrawler import gaits
+
+    c = SoftPicrawler()
+    limit_coxa(c, 48.0)
+    moves = [
+        *gaits.walk_cycle("forward"),
+        *gaits.walk_cycle("backward"),
+        *gaits.turn_cycle("left"),
+        *gaits.turn_cycle("right"),
+        *gaits.wave(),
+        *gaits.push_up(),
+        *[gaits.look(d) for d in ("left", "right", "up", "down")],
+    ]
+    for frame in moves:
+        for coord in frame:
+            alpha, beta, gamma = c.coord2polar(list(coord))
+            flag, _ = c.limit_angle([beta, alpha, gamma])
+            assert not flag, (frame, coord)

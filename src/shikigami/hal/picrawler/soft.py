@@ -33,6 +33,27 @@ SERVO_LABELS: tuple[str, ...] = tuple(
     f"{leg} {joint}" for leg in LEG_NAMES for joint in JOINT_NAMES
 )
 
+
+def limit_coxa(crawler: Any, inward_deg: float) -> None:
+    """Stop every leg swinging towards the middle of its side beyond ``inward_deg``.
+
+    A positive coxa angle turns a leg from its corner towards the neighbouring leg on the
+    same side (45 = straight out sideways), the same for all four legs. The other way
+    keeps the servo's -60. Wraps the crawler's ``limit_angle``: SunFounder's
+    ``Picrawler.set_angle`` (so ``do_step``), ``SoftPicrawler`` and ``PicrawlerMotion``
+    all clamp through it.
+    """
+    lim = float(inward_deg)
+    inner = crawler.limit_angle
+
+    def limit_angle(angles: list[float]) -> tuple[bool, list[float]]:
+        flag, (tibia, femur, coxa) = inner(angles)
+        clipped = min(lim, coxa)
+        return bool(flag) or clipped != coxa, [tibia, femur, clipped]
+
+    crawler.limit_angle = limit_angle
+
+
 GAIT_ACTIONS = (
     "forward",
     "backward",

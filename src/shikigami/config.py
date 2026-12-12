@@ -211,6 +211,9 @@ class BodyConfig(BaseModel):
     hold_s: float = 2.5
     omega: float = Field(default=6.0, gt=0.0)
     conversation: bool = True  # phase 2: posture per conversation phase, nods, speech motion
+    # Hip (coxa) swing towards the middle of the robot's side, all four legs, deg (servo max 60).
+    # Beyond ~48 the right rear leg swings into the mic arm on the shell; walking uses up to 46.
+    coxa_inward_limit_deg: float = Field(default=48.0, ge=20.0, le=60.0)
 
 
 class SoundsConfig(BaseModel):
