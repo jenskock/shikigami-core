@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -38,18 +39,25 @@ from pipecat.transports.base_output import BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 
 from ..hal.sim.audio import (
-    _resample_int16,
     mic_level,
     resolve_input_device,
     resolve_output_device,
 )
 from .mute import MicMute
+from .remote_mic import RemoteMic
+from .resample import Downsampler, to_int16
 
 # Samples at or below this are silence padding, not sound that can echo.
 _AUDIBLE_PEAK = 32
 # Speech waiting between the pipeline and the device. Small, so an
 # interruption is heard at once; large enough to ride out a busy event loop.
 _PLAYOUT_SECS = 0.12
+# Mic buffer in the sound driver. PortAudio's default on the Pi was 60 ms; with the
+# robot process using ~3 of 4 cores, the callback stalled longer than that and ALSA
+# dropped audio about every 6 s (words missing mid-sentence). The extra delay only
+# lengthens the echo hold by the same amount. Linux only: CoreAudio rounds 0.25 up to
+# ~0.8 s, and the Mac never dropped audio.
+MIC_LATENCY_S = 0.25 if sys.platform.startswith("linux") else None
 
 
 _SPEECH_FULL_RMS = 6000.0  # int16 RMS that counts as "loud" speech (level 1.0)
@@ -69,18 +77,22 @@ class HighPass:
         self._a = (2.0 * (w * w - 1.0) * k, (1.0 - np.sqrt(2.0) * w + w * w) * k)
         self._z = [0.0, 0.0]  # transposed direct form II
 
-    def __call__(self, pcm: np.ndarray) -> np.ndarray:
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        """Filter a float block; no clipping (the caller clips once, at the end)."""
         b0, b1, b2 = self._b
         a1, a2 = self._a
         z1, z2 = self._z
-        out = np.empty(pcm.size, dtype=np.float64)
-        for i, x in enumerate(pcm.astype(np.float64).tolist()):
+        out = np.empty(samples.size, dtype=np.float64)
+        for i, x in enumerate(np.asarray(samples, dtype=np.float64).tolist()):
             y = b0 * x + z1
             z1 = b1 * x - a1 * y + z2
             z2 = b2 * x - a2 * y
             out[i] = y
         self._z = [z1, z2]
-        return np.clip(out, -32768, 32767).astype(np.int16)
+        return out
+
+    def __call__(self, pcm: np.ndarray) -> np.ndarray:
+        return to_int16(self.process(pcm))
 
 
 def speech_level(samples) -> float:
@@ -235,6 +247,25 @@ class FakeAudioTransport(BaseTransport):
         return True
 
 
+def _capture_rate(sd, device: int, default: int, pipeline_rate: int) -> int:
+    """The device rate to record at: a whole multiple of the pipeline rate if it can.
+
+    The Pi's USB mic defaults to 44.1 kHz but also does 48 kHz; 48 -> 16 kHz is a clean
+    divide by 3 after the anti-alias filter instead of an interpolation.
+    """
+    if default % pipeline_rate == 0:
+        return default
+    for rate in (48000, 32000, 96000):
+        if rate % pipeline_rate:
+            continue
+        try:
+            sd.check_input_settings(device=device, samplerate=rate, channels=1, dtype="int16")
+        except Exception:
+            continue
+        return rate
+    return default
+
+
 def _require_sounddevice():
     """Import sounddevice on first use. PortAudio is absent on some machines."""
     try:
@@ -260,8 +291,10 @@ class _SoundInput(BaseInputTransport):
         log: logging.Logger,
         speaker: SpeakerActivity | None = None,
         highpass_hz: float = 0.0,
+        remote: RemoteMic | None = None,
     ) -> None:
         super().__init__(params)
+        self._remote = remote
         self._device = device
         self._native_rate = native_rate
         self._gain = gain
@@ -272,6 +305,7 @@ class _SoundInput(BaseInputTransport):
         self._log = log
         self._speaker = speaker
         self._stream: Any = None
+        self._down: Downsampler | None = None
 
     def capture(self, samples: np.ndarray, pipeline_rate: int) -> tuple[np.ndarray, float]:
         """One device block as (pipeline PCM, meter level).
@@ -279,15 +313,19 @@ class _SoundInput(BaseInputTransport):
         While the speaker is audible the PCM is silence. Silence, not a gap:
         the VAD has to see an utterance end when the robot starts talking over it.
         """
-        if self._gain != 1.0 and samples.size:
-            samples = np.clip(samples.astype(np.float32) * self._gain, -32768, 32767).astype(
-                np.int16
-            )
-        pcm = _resample_int16(samples, self._native_rate, pipeline_rate, np)
-        if pcm.size == 0:
-            return pcm, 0.0
+        # Order matters: low-pass + rate change, rumble filter, and only then the gain
+        # and the clip. Boosting first clipped the servo rumble (90 % of the noise
+        # energy, below 150 Hz) and distorted the speech riding on it.
+        if self._down is None or self._down.dst != pipeline_rate:
+            self._down = Downsampler(self._native_rate, pipeline_rate)
+        x = self._down(samples)
+        if x.size == 0:
+            return np.zeros(0, dtype=np.int16), 0.0
         if self._highpass is not None:
-            pcm = self._highpass(pcm)
+            x = self._highpass.process(x)
+        if self._gain != 1.0:
+            x = x * self._gain
+        pcm = to_int16(x)
         if self._speaker is not None and self._speaker.audible:
             return np.zeros_like(pcm), 0.0
         rms = float(np.sqrt(np.mean(pcm.astype(np.float32) ** 2)))
@@ -306,6 +344,8 @@ class _SoundInput(BaseInputTransport):
                 if self._on_level is not None:
                     self._on_level(0.0)
                 return
+            if self._remote is not None and self._remote.suppressing_local:
+                return  # someone talks through the dashboard; its audio comes from there
             samples = np.asarray(indata, dtype=np.int16).reshape(-1)
             pcm, level = self.capture(samples, self.sample_rate)
             if pcm.size == 0:
@@ -326,6 +366,7 @@ class _SoundInput(BaseInputTransport):
                 dtype="int16",
                 device=self._device,
                 blocksize=block,
+                latency=MIC_LATENCY_S,
                 callback=_callback,
             )
             self._stream.start()
@@ -341,10 +382,19 @@ class _SoundInput(BaseInputTransport):
         except Exception as exc:
             self._log.warning("mic unavailable (%s) — text input still works", exc)
             self._stream = None
+        if self._remote is not None:
+            self._remote.attach(self._push_remote, self.sample_rate, self._on_level)
         await self.set_transport_ready(frame)
+
+    async def _push_remote(self, pcm: bytes) -> None:
+        await self.push_audio_frame(
+            InputAudioRawFrame(audio=pcm, sample_rate=self.sample_rate, num_channels=1)
+        )
 
     async def cleanup(self) -> None:
         await super().cleanup()
+        if self._remote is not None:
+            self._remote.attach(None)
         stream, self._stream = self._stream, None
         if stream is not None:
             stream.stop()
@@ -468,8 +518,10 @@ class SounddeviceTransport(BaseTransport):
         echo_tail_secs: float = 0.3,
         speaker_volume: float = 1.0,
         highpass_hz: float = 0.0,
+        remote_mic: RemoteMic | None = None,
     ) -> None:
         super().__init__()
+        self._remote_mic = remote_mic
         self._speaker_volume = speaker_volume
         self._highpass_hz = highpass_hz
         self._log = log or logging.getLogger("shikigami.voice.audio")
@@ -479,6 +531,8 @@ class SounddeviceTransport(BaseTransport):
         in_info = sd.query_devices(self._in_index) if audio_in else {"default_samplerate": 16000}
         out_info = sd.query_devices(self._out_index) if audio_out else {"default_samplerate": 24000}
         self._native_in = int(in_info["default_samplerate"])
+        if audio_in:
+            self._native_in = _capture_rate(sd, self._in_index, self._native_in, pipeline_rate)
         self.output_rate = int(out_info["default_samplerate"])
         self._mute = mute
         self._on_level = on_level
@@ -509,6 +563,7 @@ class SounddeviceTransport(BaseTransport):
                 log=self._log,
                 speaker=self.speaker if self.echo_guard else None,
                 highpass_hz=self._highpass_hz,
+                remote=self._remote_mic,
             )
         return self._input
 

@@ -19,7 +19,7 @@ dependencies = [
     "pillow>=10.0",
     "pygame>=2.5",
     "pyside6-essentials>=6.6",  # sim dashboard (Qt)
-    "pipecat-ai>=1.16,<1.17",
+    "pipecat-ai[mcp]>=1.16,<1.17",  # mcp: Home Assistant's MCP server
 ]
 
 [dependency-groups]

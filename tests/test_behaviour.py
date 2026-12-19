@@ -21,6 +21,7 @@ class World:
         self.talking = False
         self.last_turn_t = 0.0  # no conversation yet
         self.seek_ok = True
+        self.why: list[str] = []
         self.affect = Affect(AffectConfig(), None, clock=lambda: self.t, hour=lambda: hour)
         self.affect.s.energy = 1.0 if 8 <= hour < 21 else 0.2
 
@@ -30,8 +31,9 @@ class World:
         async def emote(name):
             self.did.append(("emote", name))
 
-        async def seek(name):
+        async def seek(name, why):
             self.did.append(("seek", name))
+            self.why.append(why)
             return self.seek_ok
 
         async def woke():
@@ -117,6 +119,43 @@ def test_lonely_with_someone_quiet_it_starts_a_chat_once():
     w.run(600)
     assert w.count("seek") == 1  # cooldown: not again for 20 min
     assert w.b.activity == "watching"
+
+
+def test_bored_with_someone_quiet_it_says_something():
+    w = World()
+    w.affect.present.add("Jens")
+    w.affect.s.social = 0.0  # Jens is there: not lonely
+    w.affect.s.boredom = 0.9
+    w.affect.tick = lambda dt: None
+    w.run(100)
+    assert w.count("seek") == 0  # quiet for seek_after_s first
+    w.run(60)
+    assert w.did.count(("seek", "Jens")) == 1 and w.why == ["bored"]
+    w.run(600)
+    assert w.count("seek") == 1  # the same 20 min cooldown
+
+
+def test_bored_but_tired_it_keeps_quiet():
+    w = World()
+    w.affect.present.add("Jens")
+    w.affect.s.social, w.affect.s.boredom, w.affect.s.energy = 0.0, 0.9, 0.4
+    w.affect.tick = lambda dt: None
+    w.run(200)
+    assert w.count("seek") == 0
+
+
+def test_dozing_and_waking_are_noted():
+    w = World(hour=2)
+    noted: list[str] = []
+
+    async def note(kind):
+        noted.append(kind)
+
+    w.b._a.note = note
+    w.run(400)
+    assert w.b.activity == "dozing" and noted == ["dozed"]
+    asyncio.run(w.b.wake("face"))
+    assert noted == ["dozed", "woke"]
 
 
 def test_never_seeks_a_stranger():

@@ -54,7 +54,9 @@ class VoiceConfig(BaseModel):
     interrupt_while_moving: bool = False
     smart_turn: bool = False
     vad_confidence: float = 0.7
-    vad_stop_secs: float = 0.2  # Silero stop; keep this short when Smart Turn is on
+    # Silero stop. Each stop also cuts the speech-to-text segment (uploaded or committed
+    # alone), so 0.2 s split sentences at every short pause. See config/default.yaml.
+    vad_stop_secs: float = 0.6
     echo_guard: bool = True  # close the mic while the speaker is audible
     echo_tail_secs: float = 0.3  # plus device latency
     transport: VoiceTransport = "sounddevice"
@@ -88,7 +90,7 @@ class SimConfig(BaseModel):
     fake_touch_prob: float = 0.0  # per tick
     fake_sound_prob: float = 0.0  # per tick
     vad_threshold: float = 40.0  # min speech RMS (int16), raised above the noise floor
-    vad_silence_s: float = 0.5
+    vad_silence_s: float = 0.2  # after the VAD stop; turn ends after both (0.8 s)
     vad_listen_s: float = 3.0  # give up waiting for speech after this long
     mic_device: int | None = None
     speaker_device: int | None = None  # null = prefer MacBook speakers over external DACs
@@ -119,6 +121,11 @@ class WebcamConfig(BaseModel):
     fps: float = 10.0  # stream rate cap (the camera itself runs at camera.fps)
     max_side: int = 960
     quality: int = 75
+    # HTTPS with a self-signed certificate (made once in tls_dir). Browsers only allow
+    # the mic on HTTPS pages, so the page's push-to-talk button needs it.
+    tls: bool = False
+    tls_dir: str = "data/tls"
+    push_to_talk: bool = True  # "Hold to talk" button: the viewer's mic feeds the robot
 
 
 class PerceptionConfig(BaseModel):
@@ -233,9 +240,6 @@ class SoundsConfig(BaseModel):
     lines_dir: str = "data/voice_lines"  # made once: `make voice-lines`
     volume: float = Field(default=1.0, ge=0.0, le=1.0)  # relative to speech
     min_gap_s: float = 6.0  # at most one sound this often
-    hm_after_s: float = 0.8  # "hm?" only when the answer takes longer than this
-    hm_chance: float = Field(default=0.3, ge=0.0, le=1.0)  # ...and then only sometimes
-    hm_min_gap_s: float = 60.0  # ...and at most this often
 
 
 class AffectConfig(BaseModel):
@@ -264,10 +268,86 @@ class BehaviourConfig(BaseModel):
     seek_social: float = Field(default=0.6, ge=0.0, le=1.0)  # lonely above this...
     seek_after_s: float = 120.0  # ...and someone it knows quiet this long: start a chat
     seek_cooldown_s: float = 1200.0  # at most one such try this often
+    # Bored above this (and awake) with someone it knows quiet: a remark or a question.
+    # Shares seek_after_s and seek_cooldown_s with the lonely chat.
+    seek_boredom: float = Field(default=0.7, ge=0.0, le=1.0)
     glance_every_s: tuple[float, float] = (4.0, 10.0)  # alone: look around this often
     glance_aside_every_s: tuple[float, float] = (15.0, 35.0)  # watching: a glance aside
     look_yaw_deg: float = 25.0
     look_up_deg: float = 7.0
+
+
+class WebSearchConfig(BaseModel):
+    """Web search through SearXNG, which the app runs itself (skills/searxng.py)."""
+
+    enabled: bool = True
+    # Empty: start SearXNG from .searxng/ (scripts/setup-searxng.sh) on 127.0.0.1:port.
+    # A URL: use that instance instead and start nothing.
+    url: str = ""
+    port: int = 8889
+    settings: str = "config/searxng.yml"
+    language: str = "de"
+    max_results: int = Field(default=4, ge=1, le=10)
+    timeout_s: float = 8.0
+
+
+class HomeAssistantConfig(BaseModel):
+    """Home Assistant through its MCP server (Settings > Devices & services > Model
+    Context Protocol Server). Only what HA exposes to Assist is visible at all."""
+
+    enabled: bool = True  # still off until url and token are set
+    url: str = ""  # e.g. http://homeassistant.local:8123 (env HA_URL); /api/mcp is added
+    token: str = ""  # long-lived access token (env HA_TOKEN), never in the config
+    allow_control: bool = True  # false = it may only read states
+    # The one rule: never unlock or open a door (skills/home.py DoorGuard). Door-like:
+    # every lock, covers of these device classes, and switches / buttons / scripts /
+    # covers / valves whose name has an opener word anywhere ("Türöffner") or whose
+    # last word ends in a door word ("Haustür", "Garagentor"; not "Haustür Klingel").
+    door_device_classes: list[str] = Field(default_factory=lambda: ["door", "garage", "gate"])
+    opener_words: list[str] = Field(
+        default_factory=lambda: ["öffner", "oeffner", "opener", "summer", "öffnen", "open"]
+    )
+    door_endings: list[str] = Field(
+        default_factory=lambda: ["tür", "tuer", "door", "gate", "pforte", "garagentor"]
+    )
+    # whole last word only ("Tor", "Hoftor" would need an ending; "Motor" is no door)
+    door_last_words: list[str] = Field(
+        default_factory=lambda: ["tor", "hoftor", "gartentor", "rolltor", "einfahrt"]
+    )
+    # HA's MCP tools (names without HA's "domain__" prefix). Every offered tool costs
+    # prompt tokens on every turn (~13k for all 71 here), so: ``tools`` are always
+    # offered (the everyday ones); ``on_demand`` ones ("*" = all the rest) are only
+    # listed by name, and the model loads them with find_tools when it needs one
+    # ("tool search"). Excluded ones are never offered.
+    tools: list[str] = Field(
+        default_factory=lambda: [
+            "GetLiveContext",
+            "GetDateTime",
+            "HassTurnOn",
+            "HassTurnOff",
+            "HassLightSet",
+            "HassClimateSetTemperature",
+            "HassMediaPause",
+            "HassMediaUnpause",
+            "HassSetVolume",
+            "get_items",
+            "HassListAddItem",
+            "HassListCompleteItem",
+            "HassListRemoveItem",
+            "calendar_get_events",
+        ]
+    )
+    on_demand: list[str] = Field(default_factory=lambda: ["*"])
+    # look_camera: HA camera snapshots described by the vision model (perception.look)
+    cameras: bool = True
+    exclude_tools: list[str] = Field(default_factory=list)
+    timeout_s: float = 10.0
+    max_result_chars: int = 6000  # GetLiveContext without a filter lists everything
+
+
+class SkillsConfig(BaseModel):
+    web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
+    home_assistant: HomeAssistantConfig = Field(default_factory=HomeAssistantConfig)
 
 
 class MemoryConfig(BaseModel):
@@ -325,6 +405,7 @@ class Config(BaseModel):
     affect: AffectConfig = Field(default_factory=AffectConfig)
     behaviour: BehaviourConfig = Field(default_factory=BehaviourConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    skills: SkillsConfig = Field(default_factory=SkillsConfig)
     personality: PersonalityRef = Field(default_factory=PersonalityRef)
     eyes: EyesConfigModel = Field(default_factory=EyesConfigModel)
 
@@ -468,5 +549,14 @@ def load_config(path: str | Path | None = None) -> Config:
                 f"SHIKIGAMI_VOICE_TRANSPORT must be one of {_VOICE_TRANSPORTS}, got {v!r}"
             )
         cfg.voice.transport = v
+    ha = cfg.skills.home_assistant
+    if v := _env("HA_URL"):
+        ha.url = v
+    if v := _env("HA_TOKEN"):
+        ha.token = v
+    if (flag := _env_bool("HA_ENABLED")) is not None:
+        ha.enabled = flag
+    if (flag := _env_bool("WEB_SEARCH")) is not None:
+        cfg.skills.web_search.enabled = flag
 
     return cfg

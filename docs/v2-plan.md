@@ -449,8 +449,10 @@ Replaced by **short interjections in Kogane's own voice** (`sounds:` in
   or piper-http), silence trimmed, stored as WAV in `data/voice_lines/<voice key>/`. The
   key covers provider, model, voice and its settings: a new voice gets its own folder.
   At runtime the files are only read: instant, no network, no cost per use.
-- `make voice-lines` renders them on the robot (its voice, its .env) and restarts the
-  service; a second run makes only what is missing. Without files Kogane stays silent
+- `make voice-lines` renders them on the Mac with the robot's config (`config/pi.yaml`
+  and the same .env) and `make deploy` copies them to the Pi; a second run makes only
+  what is missing. `make voice-lines-play` plays them all (`MOMENTS="yawn"` for some).
+  (Until 2026-12-18 they were rendered on the robot itself.) Without files Kogane stays silent
   between words and logs the command.
 - `app/sounds.py` decides when, locally and without the LLM: "Oh, hey!" when someone
   known arrives (the LLM's greeting by name follows), "Oh? Hallo?" for a stranger,
@@ -541,6 +543,31 @@ Built and tested in unit tests and the sim (`behaviour:` in `config/default.yaml
 - The web page shows the activity in a new row.
 
 Next: `make voice-lines` (the new "waking" lines), then watch it on the robot.
+
+### Phase 7 status
+
+Started 2026-12-18, built and tested in unit tests (not yet on the robot):
+
+- **`gesture` tool** (`brain/actions.py`): the LLM can nod, double-nod, shake, tilt,
+  perk or nuzzle while it talks, with an intensity (0.3–1.5). Like `emote` it needs no
+  second completion. Only while standing still on the body controller; it blocks the
+  face's own gesture right after. flinch and droop stay tied to the scared / sad faces.
+  The prompt asks for one now and then, not every turn.
+- **The day in brief** (`memory/diary.py`): a "## Today" prompt section from the event
+  log since midnight: who came by and when, unknown faces, pets, how often it talked,
+  was touched or stopped for an obstacle, when it dozed (new `dozed` / `woke` events from
+  the behaviour), and what it last saw with `look`. It may bring these up when they fit.
+  The raw recent events no longer include `heard` and `sound` (noise, and the chat
+  already has the words).
+- **Speaking up out of boredom**: "seeking" now also starts when it is bored
+  (`behaviour.seek_boredom`, 0.7) and awake, someone it knows has been quiet for
+  `seek_after_s`: a remark about what it sees, a question about what they are doing, or
+  something from today. Same 20 min cooldown and the same gates as the lonely chat.
+  (With someone in the room loneliness falls within minutes, boredom keeps rising, so
+  this is the case of someone sitting there quietly for a long time.)
+
+Next: watch it on the robot (how often it gestures, whether the boredom remarks feel
+natural or intrusive), then tune.
 
 ## Risks
 

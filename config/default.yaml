@@ -60,7 +60,11 @@ voice:
   interrupt_while_moving: false # while the body is moving, barge-in does not cut speech off
   smart_turn: false # ket-chat uses speech-timeout + wait_for_transcript; Smart Turn optional
   vad_confidence: 0.7 # Silero
-  vad_stop_secs: 0.2 # Silero stop; keep short when Smart Turn is on
+  # Silero stop. Each stop also ends a speech-to-text segment: uploaded (streaming: false)
+  # or committed (realtime) on its own, without the rest of the sentence. At 0.2 every
+  # short pause between words split the sentence into fragments that got misheard.
+  # The turn ends after vad_stop_secs + sim.vad_silence_s of silence (0.6 + 0.2).
+  vad_stop_secs: 0.6
   # The mic is next to the speaker. The echo guard closes it while the robot is
   # audible, so the robot cannot hear, interrupt, or answer itself. You can cut
   # in while it thinks or moves, not while it talks. Turn the guard off only
@@ -77,7 +81,7 @@ sim:
   fake_touch_prob: 0.0 # simulated "pat on the head" events per reflex tick (0 = off)
   fake_sound_prob: 0.0 # simulated sound-direction events per reflex tick (0 = off)
   vad_threshold: 40.0 # unused; Silero uses voice.vad_confidence
-  vad_silence_s: 0.5 # Smart Turn stop_secs (silence before the turn ends)
+  vad_silence_s: 0.2 # silence after the VAD stop before the turn ends (Smart Turn: its stop_secs, raise it then)
   vad_listen_s: 3.0 # unused; the pipeline listens continuously
   mic_device: null # sounddevice device index, null = default input
   speaker_device: null # null = prefer MacBook speakers (avoids silent external DACs like D10s)
@@ -222,9 +226,6 @@ sounds:
   lines_dir: data/voice_lines
   volume: 1.0 # relative to speech
   min_gap_s: 6 # at most one sound this often
-  hm_after_s: 0.8 # "hm?" only when the answer takes longer than this...
-  hm_chance: 0.3 # ...then only sometimes...
-  hm_min_gap_s: 60 # ...and at most once a minute
 
 # Inner state (V2 phase 3): mood (happy..down, calm..lively) plus energy (time of day,
 # battery), need for company (rises when alone) and boredom. Shows in posture, breathing,
@@ -247,6 +248,27 @@ behaviour:
   seek_social: 0.6 # lonely above this, and someone it knows quiet for...
   seek_after_s: 120 # ...this long: it starts a little chat
   seek_cooldown_s: 1200 # at most every 20 min
+  seek_boredom: 0.7 # bored above this (and awake), someone it knows quiet: a remark
+
+# Real-world skills (src/shikigami/skills/).
+skills:
+  web_search:
+    enabled: true # SearXNG, started by the app on 127.0.0.1 (make setup-searxng; deploy does it on the Pi)
+    url: "" # empty = run our own; or another SearXNG instance's URL
+    port: 8889
+    language: de
+    max_results: 4
+  home_assistant:
+    enabled: true # but only with HA_URL + HA_TOKEN in .env (HA's "Model Context Protocol Server")
+    allow_control: true # false = read states only
+    # The one rule: never unlock or open a door (locks, door/garage/gate covers, and
+    # switches/buttons/scripts named Tür, Tor, Öffner, ...). Everything else is allowed.
+    # Every offered tool costs prompt tokens on every turn (~13k for all 71). The
+    # everyday ones are always offered; the rest only by name, loaded on demand with
+    # find_tools. Defaults in config.py (HomeAssistantConfig.tools).
+    # tools: [GetLiveContext, HassTurnOn, ...]
+    on_demand: ["*"] # [] = only `tools`
+    exclude_tools: []
 
 memory:
   path: "data/memory.sqlite3"

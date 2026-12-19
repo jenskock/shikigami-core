@@ -41,6 +41,24 @@ you are looking around.
 words only: no lists, no markdown, no emoji, no stage directions.
 """
 
+CAMERA_PROMPT = """The image is a live snapshot from the house's "{camera}" camera, \
+a fixed camera at that place. You are a small robot in the house who just looked \
+through it. Answer the human out loud.
+
+Seeing rules:
+- Only what is clearly visible right now: cars, people, animals, parcels, open or \
+closed things, weather, light. If it's dark, blurry or empty, say so simply.
+- Do not guess anyone's identity, age, mood, health or private details. Never \
+name anyone.
+
+Speaking rules:
+- {persona}
+- Talk to the human directly ("du"). Start with the place ("Am Parkplatz…", \
+"Im Garten…"); you may say "die Kamera" when it helps.
+- One or two short, simple sentences, the most important thing first. Plain spoken \
+words only: no lists, no markdown, no emoji, no stage directions.
+"""
+
 NAMES_KNOWN = (
     "Face recognition says: {view}. Use exactly these names for those people (the "
     "largest/closest face first). Never name anyone else. If you can't tell which "
@@ -91,6 +109,60 @@ def build_messages(
     ]
 
 
+def build_camera_messages(
+    jpeg: bytes, question: str, camera: str, persona: str = DEFAULT_PERSONA
+) -> list[dict]:
+    """A house camera's snapshot (skills/cameras.py), not the robot's own eyes."""
+    system = CAMERA_PROMPT.format(camera=camera, persona=persona)
+    question = question.strip()
+    ask = f"The human asked: {question!r}" if question else f"What is at the {camera} now?"
+    url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
+    return [
+        {"role": "system", "content": system},
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": ask},
+                {"type": "image_url", "image_url": {"url": url}},
+            ],
+        },
+    ]
+
+
+async def ask_vision(client: Any, model: str, messages: list[dict], max_tokens: int) -> str:
+    """One vision completion; a reply cut off by the token limit keeps whole sentences."""
+    resp = await client.chat.completions.create(
+        model=model, messages=messages, max_tokens=max_tokens, temperature=0.2
+    )
+    choice = resp.choices[0]
+    text = (choice.message.content or "").strip()
+    if getattr(choice, "finish_reason", None) == "length":
+        text = trim_to_sentence(text)
+    return text
+
+
+def camera_vision(llm_cfg, perception_cfg, persona: str = DEFAULT_PERSONA):
+    """``vision(jpeg, question, camera) -> answer`` for skills/cameras.py."""
+    from openai import AsyncOpenAI
+
+    client = AsyncOpenAI(
+        base_url=llm_cfg.base_url,
+        api_key=llm_cfg.api_key or "not-needed",
+        timeout=perception_cfg.look_timeout_s,
+    )
+    model = perception_cfg.vision_model or llm_cfg.model
+
+    async def vision(jpeg: bytes, question: str, camera: str) -> str:
+        messages = build_camera_messages(jpeg, question, camera, persona)
+        for _attempt in range(2):  # one retry for an empty / fully cut-off answer
+            text = await ask_vision(client, model, messages, perception_cfg.look_max_tokens)
+            if text:
+                return text
+        return ""
+
+    return vision
+
+
 def trim_to_sentence(text: str) -> str:
     """A reply cut off by the token limit: keep the complete sentences only."""
     m = _SENTENCE_END.match(text.strip())
@@ -138,17 +210,9 @@ class Looker:
         return self._client
 
     async def _ask(self, messages: list[dict]) -> str:
-        resp = await self._get_client().chat.completions.create(
-            model=self.model,
-            messages=messages,
-            max_tokens=self._pcfg.look_max_tokens,
-            temperature=0.2,
+        return await ask_vision(
+            self._get_client(), self.model, messages, self._pcfg.look_max_tokens
         )
-        choice = resp.choices[0]
-        text = (choice.message.content or "").strip()
-        if getattr(choice, "finish_reason", None) == "length":
-            text = trim_to_sentence(text)
-        return text
 
     async def look(self, question: str = "") -> dict[str, Any]:
         """Tool result: {"ok": True, "saw": "..."} or {"ok": False, "error": "..."}.

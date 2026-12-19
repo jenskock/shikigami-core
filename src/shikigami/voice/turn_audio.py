@@ -13,11 +13,26 @@ import time
 import wave
 from pathlib import Path
 
+import numpy as np
 from pipecat.frames.frames import Frame, InputAudioRawFrame
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
 _PRE_ROLL_S = 0.6  # the VAD fires a little after the first syllable
 _MAX_FILES = 200
+# The high-pass after the gain shifts clipped plateaus a little off the rail,
+# so "near full scale" counts as clipped.
+_CLIP_LEVEL = 32000
+
+
+def pcm_levels(pcm: bytes) -> str:
+    """Peak, RMS and share of (near-)clipped samples of int16 PCM, for the log."""
+    samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+    if samples.size == 0:
+        return "empty"
+    peak = int(np.max(np.abs(samples)))
+    rms = float(np.sqrt(np.mean(samples**2)))
+    clipped = float(np.mean(np.abs(samples) >= _CLIP_LEVEL)) * 100
+    return f"peak {peak}, rms {rms:.0f}, clipped {clipped:.2f}%"
 
 
 class TurnAudioRecorder(FrameProcessor):
@@ -28,6 +43,7 @@ class TurnAudioRecorder(FrameProcessor):
         self._chunks: collections.deque[tuple[float, bytes]] = collections.deque()
         self._rate = 16000
         self._started: float | None = None
+        self.last_levels = ""  # pcm_levels() of the last written turn
 
     async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
@@ -59,6 +75,7 @@ class TurnAudioRecorder(FrameProcessor):
             f.setsampwidth(2)
             f.setframerate(self._rate)
             f.writeframes(pcm)
+        self.last_levels = pcm_levels(pcm)
         for old in sorted(self._folder.glob("*.wav"))[:-_MAX_FILES]:
             old.unlink(missing_ok=True)
         return path

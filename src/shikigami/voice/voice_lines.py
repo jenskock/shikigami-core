@@ -1,8 +1,8 @@
 """Short interjections in Kogane's own voice ("Huch!", "Hm…", "Oh, hey!").
 
-Rendered once with the configured TTS voice (``scripts/make_voice_lines.py``,
-``make voice-lines`` on the robot) and stored as WAV files. At runtime they are only
-read from disk: instant, no network, no cost per use.
+Rendered once with the configured TTS voice (``scripts/make_voice_lines.py``:
+``make voice-lines`` on the Mac, copied by ``make deploy``) and stored as WAV files.
+At runtime they are only read from disk: instant, no network, no cost per use.
 
 The files sit in a folder per voice (``voice_key``: provider, model, voice and its
 settings). Change the voice and the app finds no lines for it until they are made again.
@@ -27,15 +27,33 @@ from .piper_http import candidate_urls, wav_pcm
 
 # What each moment sounds like. German, short, in Kogane's calm, warm tone. Several
 # variants per moment, picked at random, so it does not repeat itself.
+# Real words only: the local TTS (tiny-voca-de) mangles hums, yawns and giggles
+# ("Hm…", "Uaaah…", "Hihi."), so those became short words (2026-12-18).
+# Never a line where the model speaks next: "Mal überlegen…" while it thinks, "Ich schau
+# mal…" during a tool, "Oh, hey!" before its greeting, "Ja?" on waking all ran into
+# its answer, so those moments are gone (2026-12-18). The face shows them instead.
 PHRASES: dict[str, tuple[str, ...]] = {
-    "thinking": ("Hm…", "Hmm…", "Moment…", "Mal sehen…"),
     "startled": ("Huch!", "Oh!", "Hoppla!"),
-    "greet_known": ("Oh!", "Ah, hey!", "Oh, hey!"),  # the LLM's greeting by name follows
-    "greet_stranger": ("Oh? Hallo?", "Oh, hallo."),
-    "pet": ("Ooh!", "Oh, schau mal!"),
-    "yawn": ("Uaaah…", "Hmmm… uaaah."),
-    "pleased": ("Hehe.", "Mmh.", "Hihi."),  # petted (touch pads, later)
-    "waking": ("Hm?", "Oh… hallo.", "Mh… ja?"),  # woken from a doze
+    "pet": ("Oh, schau mal!", "Na, du?"),
+    "yawn": ("Ich bin müde…", "Zeit zum Schlafen…"),
+    "pleased": ("Schön!", "Das ist toll!", "Oh, wie schön."),  # petted (touch pads, later)
+    # When something goes wrong. Stored on the robot, so they work without the network.
+    "not_understood": ("Wie bitte?", "Nochmal, bitte?", "Das hab ich nicht verstanden."),
+    "offline": ("Oh, mein WLAN ist weg. Ich hör dich gerade nicht.", "Ich hab kein Internet."),
+    "battery_low": ("Mein Akku ist schwach. Kurze Pause.", "Ich brauch bald Strom."),
+    "battery_empty": ("Mein Akku ist leer. Bitte lad mich auf.",),
+    # Small things it notices about itself.
+    "obstacle": ("Oh, da ist was.", "Hoppla, da geht's nicht weiter."),
+    "hello": ("Da bin ich!", "Hallo, ich bin wach!"),  # started up
+    "goodnight": ("Gute Nacht!", "Schlaf gut!"),  # lying down to switch off
+}
+
+# Mood variants of every line, rendered with the local TTS's pitch and speed controls
+# (tiny-voca-de's /tts endpoint). "neutral" is the plain file; the robot picks the
+# variant matching its inner state (app/sounds.py). Other TTS providers: neutral only.
+MOODS: dict[str, dict[str, float]] = {
+    "happy": {"pitch_shift": 0.25, "pitch_range": 1.4, "speed": 1.08},
+    "tired": {"pitch_shift": -0.2, "pitch_range": 0.6, "speed": 0.88},
 }
 
 MANIFEST = "manifest.json"
@@ -60,8 +78,42 @@ def voice_key(cfg: Config) -> str:
     return f"{t.provider}-{digest}"
 
 
-def _file_name(moment: str, text: str) -> str:
-    return f"{moment}-{hashlib.sha1(text.encode()).hexdigest()[:8]}.wav"
+def _file_name(moment: str, text: str, mood: str = "neutral") -> str:
+    stem = f"{moment}-{hashlib.sha1(text.encode()).hexdigest()[:8]}"
+    return f"{stem}.wav" if mood == "neutral" else f"{stem}-{mood}.wav"
+
+
+def mood_endpoint(cfg: Config, client: httpx.Client) -> str | None:
+    """The TTS server's /tts URL if it can render moods (tiny-voca-de), else None."""
+    t = cfg.tts
+    if t.provider != "openai" or not t.base_url:
+        return None
+    root = t.base_url.rstrip("/").removesuffix("/v1")
+    try:
+        r = client.get(f"{root}/voices")
+        if r.status_code != 200 or "voices" not in r.json():
+            return None
+    except (httpx.HTTPError, ValueError):
+        return None
+    return f"{root}/tts"
+
+
+def render_mood(cfg: Config, url: str, text: str, mood: str, client: httpx.Client):
+    """One phrase in a mood variant through tiny-voca-de's /tts (pitch, range, speed)."""
+    t = cfg.tts
+    params = MOODS[mood]
+    body = {
+        "text": text,
+        "voice": t.voice,
+        "speed": round((t.speed or 1.0) * params["speed"], 3),
+        "pitch_shift": params["pitch_shift"],
+        "pitch_range": params["pitch_range"],
+        "vocos": t.model.endswith("-vocos"),
+        "format": "wav",
+    }
+    r = client.post(url, json=body)
+    r.raise_for_status()
+    return wav_pcm(r.content)
 
 
 # ---------------------------------------------------------------- rendering (once)
@@ -131,6 +183,7 @@ def make_all(
     made = kept = 0
     entries: dict[str, list[dict]] = {}
     try:
+        moods_url = mood_endpoint(cfg, client)
         for moment, texts in PHRASES.items():
             for text in texts:
                 name = _file_name(moment, text)
@@ -141,10 +194,33 @@ def make_all(
                     pcm, rate = render(cfg, text, client)
                     _write_wav(path, _trim(pcm), rate)
                     made += 1
-                entries.setdefault(moment, []).append({"text": text, "file": name})
+                entry: dict = {"text": text, "file": name}
+                if moods_url is not None:
+                    variants = {}
+                    for mood in MOODS:
+                        vname = _file_name(moment, text, mood)
+                        vpath = folder / vname
+                        if vpath.exists() and not force:
+                            kept += 1
+                        else:
+                            pcm, rate = render_mood(cfg, moods_url, text, mood, client)
+                            _write_wav(vpath, _trim(pcm), rate)
+                            made += 1
+                        variants[mood] = vname
+                    entry["moods"] = variants
+                entries.setdefault(moment, []).append(entry)
     finally:
         if own:
             client.close()
+    # Phrases taken out of PHRASES: drop their files too, so deploy doesn't copy them.
+    wanted = {e["file"] for moment_entries in entries.values() for e in moment_entries}
+    wanted |= {
+        f for moment_entries in entries.values() for e in moment_entries
+        for f in e.get("moods", {}).values()
+    }  # fmt: skip
+    for old in folder.glob("*.wav"):
+        if old.name not in wanted:
+            old.unlink()
     manifest = {
         "voice": {"provider": cfg.tts.provider, "model": cfg.tts.model, "voice": cfg.tts.voice},
         "lines": entries,
@@ -181,6 +257,10 @@ class Line:
     text: str
     pcm: bytes  # mono int16 at the output rate
     secs: float
+    moods: dict[str, Line] | None = None  # the same words, said happy / tired
+
+    def in_mood(self, mood: str) -> Line:
+        return (self.moods or {}).get(mood, self)
 
 
 class VoiceLines:
@@ -201,22 +281,33 @@ class VoiceLines:
         if not manifest.exists():
             log.warning(
                 "no voice lines for this voice (%s): Kogane stays silent between words. "
-                "Make them once: `make voice-lines` (robot) or "
-                "`uv run python scripts/make_voice_lines.py`",
+                "Make them on the Mac with `make voice-lines`, then `make deploy`",
                 folder,
             )
             return None
         data = json.loads(manifest.read_text())
+
+        def read(name: str, text: str) -> Line | None:
+            path = folder / name
+            if not path.exists():
+                return None
+            pcm, rate = wav_pcm(path.read_bytes())
+            pcm = resample(pcm, rate, out_rate)
+            return Line(text, pcm, len(pcm) / 2 / out_rate)
+
         lines: dict[str, list[Line]] = {}
         for moment, entries in data.get("lines", {}).items():
             for e in entries:
-                path = folder / e["file"]
-                if not path.exists():
+                plain = read(e["file"], e["text"])
+                if plain is None:
                     continue
-                pcm, rate = wav_pcm(path.read_bytes())
-                pcm = resample(pcm, rate, out_rate)
-                secs = len(pcm) / 2 / out_rate
-                lines.setdefault(moment, []).append(Line(e["text"], pcm, secs))
+                moods = {
+                    mood: line
+                    for mood, name in (e.get("moods") or {}).items()
+                    if (line := read(name, e["text"])) is not None
+                }
+                line = Line(plain.text, plain.pcm, plain.secs, moods or None)
+                lines.setdefault(moment, []).append(line)
         log.info(
             "voice lines: %d for %d moments (%s)",
             sum(len(v) for v in lines.values()),
@@ -228,15 +319,15 @@ class VoiceLines:
     def moments(self) -> list[str]:
         return list(self._lines)
 
-    def pick(self, moment: str) -> Line | None:
-        """A random variant, never the same one twice in a row."""
+    def pick(self, moment: str, mood: str = "neutral") -> Line | None:
+        """A random variant, never the same one twice in a row, said in ``mood``."""
         options = self._lines.get(moment) or []
         if not options:
             return None
         fresh = [line for line in options if line.text != self._last.get(moment)] or options
         line = self._rng.choice(fresh)
         self._last[moment] = line.text
-        return line
+        return line.in_mood(mood)
 
 
 def resample(pcm: bytes, src: int, dst: int) -> bytes:

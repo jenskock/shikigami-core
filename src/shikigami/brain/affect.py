@@ -230,6 +230,15 @@ class Affect:
         """0 awake .. 1 heavy lids."""
         return _clip((0.5 - self.s.energy) / 0.3, 0.0, 1.0)
 
+    def voice_mood(self) -> str:
+        """Which variant of a voice line fits: "tired", "happy" or "neutral"."""
+        s = self.s
+        if s.energy < 0.35:
+            return "tired"
+        if s.valence > 0.35 and s.arousal >= 0.4:
+            return "happy"
+        return "neutral"
+
     def describe(self) -> str:
         """A short English mood line for the LLM prompt and the dashboard."""
         s = self.s

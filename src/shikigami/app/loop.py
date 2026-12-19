@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import re
 import sys
@@ -13,8 +14,10 @@ from typing import Any, assert_never
 
 from ..brain.actions import (
     HOUSEHOLD,
+    LLM_GESTURES,
     Action,
     EmoteAction,
+    GestureAction,
     IdleAction,
     MoveAction,
     QuietAction,
@@ -39,7 +42,10 @@ from ..perception.people import PeopleSettings, PeopleTracker
 from ..perception.pipeline import describe_view, known_in_view
 from ..perception.recognition import MAX_PER_NAME, FaceGallery, build_recognizer
 from ..reflexes.loop import ReflexLoop
+from ..skills import DataTool, Skills
+from ..skills.home import is_read_tool
 from ..voice.pipeline import VoiceSession
+from ..voice.remote_mic import RemoteMic
 from ..voice.voice_lines import VoiceLines
 from .bus import EventBus
 from .latency import LatencyTracker
@@ -48,6 +54,11 @@ from .stdin_lines import StdinLines
 from .webcam import CameraWebServer
 
 _SECS_PER_STEP = 0.4
+
+
+def _repo_path(path: str) -> Path:
+    p = Path(path)
+    return p if p.is_absolute() else REPO_ROOT / p
 
 
 def _duration_for_move(action: MoveAction, motion=None) -> float | None:
@@ -101,6 +112,18 @@ BODY_GESTURES: dict[str, str] = {
 }
 
 
+def skill_outcome(result: dict[str, Any]) -> str:
+    """One short line for the tools panel: what a skill call came back with."""
+    if refused := result.get("refused"):
+        return f"refused: {refused}"
+    if not result.get("ok"):
+        return f"failed: {result.get('error', '?')}"
+    if "results" in result:
+        return f"{len(result['results'])} results"
+    text = " ".join(str(result.get("saw") or result.get("result", "ok")).split())
+    return text if len(text) <= 60 else text[:59] + "…"
+
+
 class App:
     def __init__(
         self,
@@ -149,6 +172,10 @@ class App:
         self.voice: VoiceSession | None = None
         self._use_voice = use_voice
         self.webcam: CameraWebServer | None = None
+        self.skills: Skills | None = None
+        self.remote_mic: RemoteMic | None = (
+            RemoteMic() if cfg.webcam.enabled and cfg.webcam.push_to_talk else None
+        )
 
     async def start(self) -> None:
         await self.hal.start()
@@ -162,6 +189,12 @@ class App:
             self._start_perception()
         await self._start_webcam()
         if self._use_voice and self.brain is not None:
+            self.skills = await Skills.start(
+                self.cfg,
+                log=logging.getLogger("shikigami.skills"),
+                persona=persona_from(getattr(self.brain, "_personality", None)),
+            )
+            self.brain.skill_notes = list(self.skills.prompt_notes)
             self.voice = VoiceSession(
                 self.cfg,
                 self.brain,
@@ -171,13 +204,17 @@ class App:
                 moving=lambda: self.hal.motion.moving,
                 on_level=self._on_mic_level,
                 state=self._state_dict,
-                events=lambda: self.memory.recent_events(8),
+                # turns are in the chat, heard is the same words, sound is noise
+                events=lambda: self.memory.recent_events(8, skip=("turn", "heard", "sound")),
                 note_tool_line=self._note_tool,
                 on_ui=self._set_sim_state,
                 on_heard=self._on_voice_heard,
                 on_phase=self._on_phase,
                 vision_tool=self.vision_tool if self._vision_tools else None,
+                remote_mic=self.remote_mic,
+                on_trouble=self._on_voice_trouble,
                 vision_tools=self._vision_tools,
+                skill_tools=[self._wrap_skill(t) for t in self.skills.tools],
                 log=logging.getLogger("shikigami.voice"),
             )
             await self.voice.start()
@@ -218,6 +255,8 @@ class App:
             await self.brain.warmup()
         if self.voice is not None and self.cfg.voice.ready_chime and await self.voice.chime():
             self.log.info("ready chime played")
+        if self.sounds is not None:
+            await self.sounds.hello()
 
     def _start_affect(self) -> None:
         """The inner state: fed by events, shown in body, eyes and the LLM's mood line."""
@@ -268,6 +307,11 @@ class App:
                     set_tone(tone.z, tone.pitch, tone.breath_rate, tone.breath_depth)
                 if set_tired is not None:
                     set_tired(affect.eye_tired())
+                behaviour = self.behaviour
+                self._set_sim_state(  # dashboard bars and activity row, like the web page
+                    affect=self._affect_status(),
+                    activity=behaviour.activity.replace("_", " ") if behaviour else "",
+                )
                 line = affect.describe()
                 if line != self._mood_line:
                     self._mood_line = line
@@ -290,12 +334,11 @@ class App:
             return
         voice, motion, face = self.voice, self.hal.motion, self.hal.expression
 
-        async def seek(name: str) -> bool:
-            return self.attention is not None and await self.attention.seek_company(name)
+        async def seek(name: str, why: str) -> bool:
+            return self.attention is not None and await self.attention.seek_company(name, why)
 
         async def woke() -> None:
-            if self.sounds is not None:
-                await self.sounds.on_wake()
+            pass  # no "Ja?": a conversation usually follows, and the face says it
 
         def conversing() -> bool:
             return voice is not None and (
@@ -315,6 +358,7 @@ class App:
             woke=woke,
             conversing=conversing,
             last_turn=lambda: voice.last_turn_t if voice is not None else 0.0,
+            note=lambda kind: self.bus.publish(kind, {}),
         )
         behaviour = Behaviour(self.cfg.behaviour, self.affect, actions)
         self.behaviour = behaviour
@@ -365,12 +409,10 @@ class App:
         }
 
     def _on_phase(self, phase: str) -> None:
-        """Conversation phase from the voice session: the body's posture, the "hm?"."""
+        """Conversation phase from the voice session: the body's posture."""
         set_phase = getattr(self.hal.motion, "set_phase", None)
         if set_phase is not None:
             set_phase(phase)
-        if self.sounds is not None:
-            self.sounds.on_phase(phase)
 
     def _start_sounds(self) -> None:
         voice = self.voice
@@ -386,10 +428,23 @@ class App:
         if not root.is_absolute():
             root = REPO_ROOT / root
         lines = VoiceLines.load(self.cfg, root, voice.output_rate)
-        self.sounds = SoundReactions(self.cfg.sounds, lines, play=voice.play_pcm, quiet=quiet)
-        self.bus.subscribe("person_arrived", self.sounds.on_arrived)
+
+        def mood() -> str:
+            return self.affect.voice_mood() if self.affect is not None else "neutral"
+
+        def engaged() -> bool:
+            """Someone to answer: a face in view, or a conversation in the last minute."""
+            if voice.last_turn_t and time.monotonic() - voice.last_turn_t < 60.0:
+                return True
+            latest = self.perception.latest() if self.perception is not None else None
+            return latest is not None and bool(latest.people or latest.of("face"))
+
+        self.sounds = SoundReactions(
+            self.cfg.sounds, lines, play=voice.play_pcm, quiet=quiet, mood=mood, engaged=engaged
+        )
         self.bus.subscribe("object_appeared", self.sounds.on_object)
         self.bus.subscribe("touch", self.sounds.on_touch)
+        self.bus.subscribe("obstacle", self.sounds.on_obstacle)
 
     def _start_attention(self) -> None:
         voice = self.voice
@@ -433,8 +488,11 @@ class App:
             view=lambda: self._state_dict()["in_view"],
             ui_state=self._ui_status,
             affect=self._affect_status,
+            tools=lambda: list(self._ui_state.tool_log[-14:]) if self._ui_state else [],
             sensors=self.hal.sensors.read,
             on_sleep=lambda: self._start_sleep(check_words=False),
+            remote_mic=self.remote_mic,
+            tls_dir=_repo_path(wcfg.tls_dir) if wcfg.tls else None,
             log=logging.getLogger("shikigami.webcam"),
         )
         try:
@@ -496,12 +554,44 @@ class App:
             tools += ["remember_face", "forget_face"]
         self._vision_tools = tuple(tools)
 
+    def _wrap_skill(self, tool: DataTool) -> DataTool:
+        """A skill call on every level, not only for the LLM: the tools panel (dashboard
+        and web page), a face and "Ich schau mal…" while it searches or reads, a nod or a
+        head shake after a change in the house, and an event for the day's memory."""
+        change = tool.name != "web_search" and not is_read_tool(tool.name)
+
+        async def call(args: dict[str, Any]) -> dict[str, Any]:
+            shown = ", ".join(f"{k}={v!r}" for k, v in args.items())
+            self.log.info("tool %s(%s)", tool.name, shown)
+            self._note_tool_marker(f"{tool.name}({shown})")
+            if not change:  # looking something up takes a moment: show it
+                await self.hal.expression.emote(
+                    "curious" if tool.name == "web_search" else "focused"
+                )
+            result = await tool.call(args)
+            self._note_tool_marker(f"  → {skill_outcome(result)}")
+            if tool.name == "web_search":
+                await self.bus.publish(
+                    "searched", {"query": args.get("query", ""), "ok": bool(result.get("ok"))}
+                )
+            elif change:
+                target = args.get("name") or args.get("area") or args.get("floor") or ""
+                payload = {"tool": tool.name, "target": target, "ok": bool(result.get("ok"))}
+                if refused := result.get("refused"):
+                    payload["refused"] = refused
+                await self.bus.publish("home", payload)
+                self._play_gesture("nod" if result.get("ok") else "shake", 0.7)
+            return result
+
+        return dataclasses.replace(tool, call=call)
+
     async def vision_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "look":
             if self.looker is None:
                 return {"ok": False, "error": "looking is not available"}
             question = str(args.get("question") or "")
             self.log.info("tool look(question=%r)", question)
+            self._note_tool_marker(f"look(question={question!r})")
             await self.hal.expression.emote("curious")
             result = await self.looker.look(question)
             await self.bus.publish("looked", {"saw": result.get("saw", result.get("error"))})
@@ -583,6 +673,8 @@ class App:
             self.affect.save()
         if self.voice is not None:
             await self.voice.stop()
+        if self.skills is not None:
+            await self.skills.stop()  # SearXNG, the Home Assistant connection
         if self._reflex:
             self._reflex.stop()
         if self._reflex_task:
@@ -699,10 +791,12 @@ class App:
             self._start_gesture(action.name)
             if self.affect is not None:
                 self.affect.on_emote(action.name)
+        elif isinstance(action, GestureAction):
+            self._play_gesture(action.name, action.intensity)
         elif isinstance(action, RememberAction):
             with tracker.stage("exec:remember"):
                 person = self._memory_person(action.person)
-                self.memory.remember(action.key, action.value, person=person)
+                self.memory.remember(action.key, action.value, person=person, days=action.days)
                 self.log.info(
                     "remembered %s=%s (%s)", action.key, action.value, person or HOUSEHOLD
                 )
@@ -735,21 +829,36 @@ class App:
         self._last_power_note = now
         self._say_soon(
             "Your power just dipped too low, so you stopped moving to stay safe. "
-            "Say in one short sentence that your battery is weak and you need a short break."
+            "Say in one short sentence that your battery is weak and you need a short break.",
+            empty=False,
         )
 
     def _on_battery_critical(self, volts: float) -> None:
         self._say_soon(
             f"Your battery is almost empty ({volts:.1f} V). Say in one short sentence "
-            "that you have to lie down and switch off now, and ask to be charged."
+            "that you have to lie down and switch off now, and ask to be charged.",
+            empty=True,
         )
         self._start_sleep(check_words=False)
 
-    def _say_soon(self, note: str) -> None:
-        voice = self.voice
-        if voice is None:
+    def _say_soon(self, note: str, *, empty: bool) -> None:
+        """A battery warning: the stored line (works offline), else the LLM says it."""
+
+        async def say() -> None:
+            if self.sounds is not None and await self.sounds.battery(empty):
+                return
+            if self.voice is not None:
+                await self.voice.notice(note)
+
+        task = asyncio.create_task(say(), name="power-note")
+        self._notes.add(task)
+        task.add_done_callback(self._notes.discard)
+
+    def _on_voice_trouble(self, kind: str) -> None:
+        """Speech without a transcript, or no network: say so (stored lines, offline)."""
+        if self.sounds is None:
             return
-        task = asyncio.create_task(voice.notice(note), name="power-note")
+        task = asyncio.create_task(self.sounds.on_trouble(kind), name=f"trouble-{kind}")
         self._notes.add(task)
         task.add_done_callback(self._notes.discard)
 
@@ -782,6 +891,8 @@ class App:
             self.log.info("bedtime: body resting; power.allow_shutdown is off, staying on")
             self._wake_body()
             return
+        if self.sounds is not None and (line := await self.sounds.goodnight()):
+            await asyncio.sleep(line.secs + 0.5)  # let it finish before the power goes
         self.log.warning("bedtime: shutting the machine down")
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -838,6 +949,26 @@ class App:
         task = asyncio.create_task(self._run_gesture(steps), name=f"gesture-{emote}")
         self._gestures.add(task)
         task.add_done_callback(self._gestures.discard)
+
+    def _play_gesture(self, name: str, intensity: float) -> bool:
+        """The LLM's own gesture (nod, tilt, ...): on the body controller only, while
+        standing still. No cooldown, but the face's gesture right after is skipped."""
+        if (
+            name not in LLM_GESTURES
+            or not self.cfg.reflexes.emote_gestures
+            or self._posture != "stand"
+            or self.hal.motion.moving
+            or self._body_lock.locked()
+        ):
+            self.log.info("no gesture %s: not standing still", name)
+            return False
+        gesture = getattr(self.hal.motion, "gesture", None)
+        if gesture is None or not gesture(name, max(0.3, min(1.5, intensity))):
+            self.log.info("no gesture %s: body controller not running", name)
+            return False
+        self._last_gesture = (name, time.monotonic())
+        self.log.info("gesture %s (asked, %.1f)", name, intensity)
+        return True
 
     async def _run_gesture(self, steps: tuple[str, ...]) -> None:
         motion = self.hal.motion

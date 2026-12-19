@@ -1,10 +1,11 @@
 import asyncio
 import wave
 
+import numpy as np
 from pipecat.frames.frames import InputAudioRawFrame
 from pipecat.processors.frame_processor import FrameDirection
 
-from shikigami.voice.turn_audio import TurnAudioRecorder
+from shikigami.voice.turn_audio import TurnAudioRecorder, pcm_levels
 
 
 def _feed(rec: TurnAudioRecorder, n: int) -> None:
@@ -29,6 +30,13 @@ def test_turn_is_written_with_transcript_name(tmp_path):
     with wave.open(str(path)) as f:
         assert f.getframerate() == 16000
         assert f.getnframes() == 3200
+    assert rec.last_levels == "peak 1, rms 1, clipped 0.00%"
+
+
+def test_levels_count_clipped_samples():
+    pcm = np.array([32767, -32768, 100, -100], dtype=np.int16).tobytes()
+    assert pcm_levels(pcm) == "peak 32768, rms 23170, clipped 50.00%"
+    assert pcm_levels(b"") == "empty"
 
 
 def test_no_start_no_file(tmp_path):

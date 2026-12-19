@@ -7,8 +7,10 @@ Twice a second the selector picks one activity from the situation and the inner 
   nothing extra.
 - **dozing**: tired and nobody has talked to it for a while. It sinks down, the eyes get
   sleepy, the breathing slow and deep. A face, a voice or a touch wakes it ("Hm?").
-- **seeking**: someone it knows is there, it is lonely, and nobody has said anything
-  for a while: it starts a little chat on its own (rarely; never when told quiet).
+- **seeking**: someone it knows is there, it is lonely or bored, and nobody has said
+  anything for a while: it starts a little chat on its own (rarely; never when told
+  quiet). Lonely: a friendly question. Bored: a remark about what it sees, a question
+  about what they are doing, or something from earlier today.
 - **watching**: someone (or a pet) is in view. The camera tracking follows them; now
   and then it glances aside for a moment, as people do.
 - **looking around**: nobody there. It glances around and up now and then: more often
@@ -40,10 +42,11 @@ class Actions:
     set_phase: Callable[[str], None]  # "dozing" / "idle" posture
     emote: Callable[[str], Awaitable[None]]
     gesture: Callable[[str], bool]
-    seek: Callable[[str], Awaitable[bool]]  # name -> a proactive line was started
-    woke: Callable[[], Awaitable[None]]  # the "Hm?" on waking
+    seek: Callable[[str, str], Awaitable[bool]]  # name, "lonely"/"bored" -> line started
+    woke: Callable[[], Awaitable[None]]  # after waking (the face and perk are done)
     conversing: Callable[[], bool]  # someone speaking or the robot busy with a turn
     last_turn: Callable[[], float]  # monotonic time of the last turn; 0 = none yet
+    note: Callable[[str], Awaitable[object]] | None = None  # "dozed" / "woke" -> event log
 
 
 class Behaviour:
@@ -68,6 +71,7 @@ class Behaviour:
         self._started = clock()  # start-up counts as "just talked" for dozing and seeking
         self._next_glance = clock() + 3.0
         self._last_seek = -1e12
+        self._seek_why = "lonely"
         self.pets: set[str] = set()  # kinds of animal in view (object_appeared / _gone)
 
     # ------------------------------------------------------------ events
@@ -80,6 +84,7 @@ class Behaviour:
         if self.activity != "dozing":
             return
         self._log.info("waking up (%s)", why)
+        await self._note("woke")
         self._a.set_phase("idle")
         await self._a.emote("neutral")
         self._a.gesture("perk")
@@ -107,14 +112,22 @@ class Behaviour:
             return "dozing"
         if (
             self._known_here()
-            and s.social > c.seek_social
             and quiet_for > c.seek_after_s
             and now - self._last_seek > c.seek_cooldown_s
         ):
-            return "seeking"
+            if s.social > c.seek_social:
+                self._seek_why = "lonely"
+                return "seeking"
+            if s.boredom > c.seek_boredom and s.energy >= c.doze_energy + 0.1:
+                self._seek_why = "bored"
+                return "seeking"
         if self._someone_here():
             return "watching"
         return "looking_around"
+
+    async def _note(self, kind: str) -> None:
+        if self._a.note is not None:
+            await self._a.note(kind)
 
     def _switch(self, activity: str) -> None:
         if activity != self.activity:
@@ -133,6 +146,7 @@ class Behaviour:
                 await self.wake("voice")  # talked to while dozing
             elif nxt == "dozing":
                 self._log.info("dozing off")
+                await self._note("dozed")
                 self._a.set_phase("dozing")
                 await self._a.emote("sleepy")
             self._switch(nxt)
@@ -147,8 +161,8 @@ class Behaviour:
     async def _seek(self) -> None:
         self._last_seek = self._clock()  # one try per cooldown, said or not
         names = self._known_here()
-        if names and await self._a.seek(names[0]):
-            self._log.info("seeking company: %s", names[0])
+        if names and await self._a.seek(names[0], self._seek_why):
+            self._log.info("seeking company: %s (%s)", names[0], self._seek_why)
         self._switch("watching")
 
     async def _look_around(self) -> None:

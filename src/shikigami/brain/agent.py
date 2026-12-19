@@ -16,10 +16,17 @@ from openai import OpenAI
 
 from ..concurrency import run_detached
 from ..config import LLMConfig
+from ..memory.diary import IGNORED, day_start, summarize_day
 from ..memory.store import MemoryStore
 from ..personality.loader import Personality
 from .actions import Action, fake_message, parse_message
-from .prompts import build_situation, build_system_prompt, build_user_message, format_memory
+from .prompts import (
+    build_situation,
+    build_system_prompt,
+    build_today,
+    build_user_message,
+    format_memory,
+)
 
 OnAction = Callable[[Action], Awaitable[None]]
 
@@ -46,6 +53,8 @@ class Brain:
         self._memory = memory
         self._log = log or logging.getLogger("shikigami.brain")
         self._client: OpenAI | None = None
+        # Prompt lines for the skills that are running (web search, home), set by the app.
+        self.skill_notes: list[str] = []
 
     def _get_client(self) -> OpenAI:
         if self._client is None:
@@ -86,8 +95,27 @@ class Brain:
         parts = [build_system_prompt(self._personality, mood, memory)]
         if earlier:
             parts.append(earlier)
+        if today := build_today(self.today()):
+            parts.append(today)
+        if self.skill_notes:
+            parts.append("## Real world\n" + "\n".join(f"- {n}" for n in self.skill_notes))
         parts.append(build_situation(events, state))
         return "\n\n".join(parts)
+
+    def today(self) -> str:
+        """Today's events in brief, for the prompt. "" if nothing happened (or no store)."""
+        get = getattr(self._memory, "events_since", None)
+        if get is None:
+            return ""
+        now = time.time()
+        start = day_start(now)
+        try:
+            events = get(start, skip=tuple(IGNORED))
+            turns = self._memory.count_since("turn", start)
+        except Exception:
+            self._log.exception("could not read today's events")
+            return ""
+        return summarize_day(events, turns=turns, now=now)
 
     def build_messages(self, user_text: str, events: list, state: dict) -> list[dict[str, str]]:
         memory = format_memory(self._memory.facts(), state.get("people_in_view"))

@@ -294,3 +294,7 @@ def test_seeking_company_starts_a_chat_but_keeps_the_usual_gates():
     w.can = False  # busy, someone talking
     assert not asyncio.run(w.policy.seek_company("Jens"))
     assert len(w.notices) == 1
+    w.can = True
+    w.mono += 120
+    assert asyncio.run(w.policy.seek_company("Jens", "bored"))
+    assert "bored" in w.notices[-1] and "state.in_view" in w.notices[-1]

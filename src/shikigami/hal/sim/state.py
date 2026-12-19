@@ -10,6 +10,9 @@ class SimState:
         self.backend = backend
         self.last_motion: str = ""
         self.mood: str = "neutral"
+        self.activity: str = ""  # what it does on its own (brain/behaviour.py)
+        # inner state 0..1 (valence -1..1): energy, social, boredom, valence, arousal
+        self.affect: dict[str, float] | None = None
         self.last_heard: str = ""
         self.last_latency: str = ""
         self.status: str = "idle"

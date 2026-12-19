@@ -676,6 +676,41 @@ def test_turn_waits_for_the_followup_a_tool_asked_for():
     assert session.idle and session._reply == "Hallo du!"
 
 
+def test_an_owed_followup_is_pushed_when_pipecat_holds_it():
+    """A noise after speaking made Pipecat think the user speaks: the tool's answer
+    only came with the next sentence. The session pushes it after a grace time."""
+    from pipecat.processors.frame_processor import FrameDirection
+
+    session = _bare_session()
+    pushed: list = []
+
+    class Assistant:
+        async def push_context_frame(self, direction):
+            pushed.append(direction)
+
+    session._assistant = Assistant()
+
+    async def run():
+        session._idle.clear()  # a turn is running
+        session._bot_speaking = True  # "Moment, ich schau nach." is playing
+        session.expect_followup()
+        session.note_llm_finished()
+        task = asyncio.create_task(session._followup_watchdog(after_s=0.02))
+        await asyncio.sleep(0.05)
+        assert pushed == []  # never while it still speaks
+        session.note_bot_stopped()
+        await task
+        assert pushed == [FrameDirection.UPSTREAM]
+        # it started in time: nothing to push
+        pushed.clear()
+        session.expect_followup()
+        session.note_llm_started()
+        await asyncio.sleep(0.05)
+        assert pushed == []
+
+    asyncio.run(run())
+
+
 def test_build_stt_elevenlabs():
     from pipecat.services.elevenlabs.stt import ElevenLabsRealtimeSTTService
 
@@ -864,3 +899,14 @@ def test_ready_chime_is_a_soft_two_note_bell():
     assert abs(s[-200:]).max() < 0.05 * abs(s).max()  # faded out at the end
     second = int(0.13 * rate)
     assert abs(s[second - 40 : second]).max() < abs(s[second + 200 : second + 600]).max()
+
+
+def test_stt_keyterms_add_known_faces_once():
+    from shikigami.voice.pipeline import stt_keyterms
+
+    assert stt_keyterms(["Kogane", "Milo"], ["Jens", "milo", " ", "Ella"]) == [
+        "Kogane",
+        "Milo",
+        "Jens",
+        "Ella",
+    ]

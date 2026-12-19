@@ -184,3 +184,64 @@ def test_no_gesture_while_lying_down(tmp_path):
         assert motion.calls == ["lie", "stand", "wave"]
 
     asyncio.run(run())
+
+
+class _BodyMotion(_Motion):
+    """A motion with a running body controller: procedural gestures work."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gestures: list[tuple[str, float]] = []
+
+    def gesture(self, name: str, intensity: float = 1.0) -> bool:
+        self.gestures.append((name, intensity))
+        return True
+
+
+def test_llm_gestures_exist_on_the_body():
+    from shikigami.brain.actions import LLM_GESTURES
+    from shikigami.hal.picrawler.body import GESTURES
+
+    assert set(LLM_GESTURES) <= set(GESTURES)
+    schema = next(s for s in TOOL_SCHEMAS if s["function"]["name"] == "gesture")
+    assert schema["function"]["parameters"]["properties"]["name"]["enum"] == list(LLM_GESTURES)
+
+
+def test_gesture_tool_nods_and_blocks_the_faces_gesture(tmp_path):
+    from shikigami.brain.actions import GestureAction, parse_tool_call
+
+    app, _ = _app(tmp_path)
+    app.cfg.reflexes.gesture_cooldown_s = 60.0
+    motion = _BodyMotion()
+    app.hal.motion = motion
+
+    async def run() -> None:
+        await app.execute(parse_tool_call("gesture", '{"name": "nod", "intensity": 3}'))
+        await app.execute(EmoteAction(name="love"))  # its nuzzle comes too soon after
+        await app.execute(GestureAction(name="flinch"))  # not offered to the LLM
+        await _settle(app)
+
+    asyncio.run(run())
+    assert motion.gestures == [("nod", 1.5)]
+    assert motion.calls == []
+
+
+def test_gesture_tool_needs_the_robot_standing_still(tmp_path):
+    from shikigami.brain.actions import GestureAction
+
+    app, _ = _app(tmp_path)
+    motion = _BodyMotion()
+    app.hal.motion = motion
+
+    async def run() -> None:
+        await app.execute(MoveAction(motion="lie"))
+        await app.execute(GestureAction(name="tilt"))
+        motion.moving = True
+        await app.execute(MoveAction(motion="stand"))
+        motion.moving = True
+        await app.execute(GestureAction(name="tilt"))
+        motion.moving = False
+        await app.execute(GestureAction(name="tilt"))
+
+    asyncio.run(run())
+    assert motion.gestures == [("tilt", 1.0)]

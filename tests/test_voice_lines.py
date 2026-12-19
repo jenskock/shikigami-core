@@ -85,9 +85,53 @@ def test_openai_compatible_voice(tmp_path):
     cfg = cfg_for("openai")
     reqs: list = []
     make_all(cfg, tmp_path, client=fake_tts(reqs))
-    body = json.loads(reqs[0].content)
-    assert str(reqs[0].url) == "https://tts.example/v1/audio/speech"
+    speech = [r for r in reqs if r.method == "POST"]
+    body = json.loads(speech[0].content)
+    assert str(speech[0].url) == "https://tts.example/v1/audio/speech"
     assert body["voice"] == "coral" and body["response_format"] == "wav"
+    # a server without tiny-voca's /voices gets no mood variants
+    assert all(r.url.path == "/v1/audio/speech" for r in speech)
+
+
+def tiny_voca(requests: list):
+    """A fake tiny-voca-de: /voices answers, /tts renders the mood variants."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/voices":
+            return httpx.Response(200, json={"voices": ["DE-F", "DE-M"], "default": "DE-F"})
+        return httpx.Response(200, content=wav(tone(24000), 24000))
+
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def test_mood_variants_with_tiny_voca(tmp_path):
+    from shikigami.voice.voice_lines import MOODS
+
+    cfg = cfg_for("openai")
+    cfg.tts.base_url, cfg.tts.model, cfg.tts.voice = (
+        "http://jesktop:8770/v1",
+        "tiny-voca-de",
+        "DE-F",
+    )
+    reqs: list = []
+    folder, made, _ = make_all(cfg, tmp_path, client=tiny_voca(reqs))
+    n = sum(len(v) for v in PHRASES.values())
+    assert made == n * (1 + len(MOODS))
+    tts = [json.loads(r.content) for r in reqs if r.url.path == "/tts"]
+    assert len(tts) == n * len(MOODS)
+    happy = next(b for b in tts if b["pitch_shift"] == MOODS["happy"]["pitch_shift"])
+    assert happy["voice"] == "DE-F" and happy["format"] == "wav" and happy["vocos"] is False
+
+    lines = VoiceLines.load(cfg, tmp_path, out_rate=24000)
+    plain = lines.pick("hello")
+    assert plain.moods is not None and set(plain.moods) == set(MOODS)
+    assert lines.pick("hello", "tired").text in PHRASES["hello"]
+    assert lines.pick("hello", "sad").text in PHRASES["hello"]  # unknown mood: the plain file
+
+    # a second run makes nothing; dropping a phrase drops its variants too
+    _, made_again, _ = make_all(cfg, tmp_path, client=tiny_voca([]))
+    assert made_again == 0
 
 
 def test_another_voice_gets_its_own_folder():
@@ -114,10 +158,10 @@ def test_no_lines_for_this_voice_is_silent_not_an_error(tmp_path):
 
 def test_pick_never_repeats_twice_in_a_row():
     lines = VoiceLines(
-        {"thinking": [Line(t, b"\0\0", 0.0) for t in ("Hm…", "Hmm…", "Moment…")]},
+        {"startled": [Line(t, b"\0\0", 0.0) for t in ("Huch!", "Oh!", "Hoppla!")]},
         rng=random.Random(0),
     )
-    picks = [lines.pick("thinking").text for _ in range(30)]
+    picks = [lines.pick("startled").text for _ in range(30)]
     assert all(a != b for a, b in zip(picks, picks[1:], strict=False))
     assert lines.pick("unknown") is None
 
@@ -136,13 +180,22 @@ class Harness:
         self.t = 0.0
         self.said: list[str] = []
         self.quiet = False
-        texts = {m: [Line(f"{m}-{i}", m.encode(), 0.3) for i in range(2)] for m in PHRASES}
-        base = {"min_gap_s": 6.0, "hm_after_s": 0.05, "hm_chance": 1.0, "hm_min_gap_s": 60.0}
+        self.mood = "neutral"
+        self.engaged = True
+
+        def line(m: str, i: int) -> Line:
+            moods = {md: Line(f"{m}-{i}", f"{m}:{md}".encode(), 0.3) for md in ("happy", "tired")}
+            return Line(f"{m}-{i}", m.encode(), 0.3, moods)
+
+        texts = {m: [line(m, i) for i in range(2)] for m in PHRASES}
+        base = {"min_gap_s": 6.0}
         self.s = SoundReactions(
             SoundsConfig(**{**base, **cfg}),
             VoiceLines(texts, rng=random.Random(0)),
             play=self._play,
             quiet=lambda: self.quiet,
+            mood=lambda: self.mood,
+            engaged=lambda: self.engaged,
             clock=lambda: self.t,
             rng=random.Random(0),
         )
@@ -156,16 +209,18 @@ def ev(**payload):
     return SimpleNamespace(payload=payload)
 
 
-def test_known_and_unknown_faces():
+def test_no_line_where_the_model_speaks_next():
+    """Fillers and greetings ran into the model's answer ("Mal überlegen…")."""
+    for moment in ("thinking", "looking", "greet_known", "greet_stranger", "waking"):
+        assert moment not in PHRASES
     h = Harness(min_gap_s=0)
+    assert not hasattr(h.s, "on_arrived") and not hasattr(h.s, "on_phase")
 
     async def run():
-        await h.s.on_arrived(ev(name="Jens"))
-        await h.s.on_arrived(ev(name="unknown"))
         await h.s.on_touch(ev())
 
     asyncio.run(run())
-    assert h.said == ["greet_known", "greet_stranger", "startled"]
+    assert h.said == ["startled"]
 
 
 def test_quiet_while_anyone_speaks_and_with_a_gap():
@@ -194,53 +249,67 @@ def test_bedtime_yawn_ignores_the_gap():
     asyncio.run(run())
 
 
+def test_lines_follow_the_mood():
+    h = Harness(min_gap_s=0)
+
+    async def run():
+        await h.s.on_obstacle(ev(distance_cm=12))
+        h.mood = "tired"
+        await h.s.on_obstacle(ev(distance_cm=12))
+        h.mood = "happy"
+        await h.s.hello()
+
+    asyncio.run(run())
+    assert h.said == ["obstacle", "obstacle:tired", "hello:happy"]
+
+
+def test_not_understood_only_with_someone_there_and_not_too_often():
+    h = Harness(min_gap_s=0)
+
+    async def run():
+        h.engaged = False
+        await h.s.on_trouble("not_understood")  # nobody around: a noise
+        h.engaged = True
+        await h.s.on_trouble("not_understood")
+        h.t = 10.0
+        await h.s.on_trouble("not_understood")  # too soon again
+        h.t = 40.0
+        await h.s.on_trouble("not_understood")
+
+    asyncio.run(run())
+    assert h.said == ["not_understood", "not_understood"]
+
+
+def test_offline_ignores_the_gap_but_says_it_once_per_five_minutes():
+    h = Harness()
+
+    async def run():
+        assert await h.s.say("startled")
+        await h.s.on_trouble("offline")  # right after another line: still said
+        h.t = 60.0
+        await h.s.on_trouble("offline")
+        h.t = 400.0
+        await h.s.on_trouble("offline")
+
+    asyncio.run(run())
+    assert h.said == ["startled", "offline", "offline"]
+
+
+def test_battery_and_goodnight_return_the_line():
+    h = Harness()
+
+    async def run():
+        low = await h.s.battery(empty=False)
+        empty = await h.s.battery(empty=True)
+        night = await h.s.goodnight()
+        return low, empty, night
+
+    low, empty, night = asyncio.run(run())
+    assert low.text.startswith("battery_low") and empty.text.startswith("battery_empty")
+    assert night.secs == 0.3
+    assert h.said == ["battery_low", "battery_empty", "goodnight"]
+
+
 def test_without_recorded_lines_it_stays_silent():
     s = SoundReactions(SoundsConfig(), None, play=None, quiet=lambda: False)
     assert not asyncio.run(s.say("startled"))
-
-
-async def _turn(h: Harness, answer_after: float, start: str = "listening") -> None:
-    h.s.on_phase(start)
-    h.s.on_phase("thinking")
-    await asyncio.sleep(answer_after)
-    h.s.on_phase("speaking")
-    await asyncio.sleep(0.01)
-
-
-def test_hm_only_when_the_answer_takes_a_while():
-    h = Harness(min_gap_s=0, hm_min_gap_s=0)
-    asyncio.run(_turn(h, 0.01))
-    assert h.said == []
-    asyncio.run(_turn(h, 0.15))
-    assert h.said == ["thinking"]
-
-
-def test_hm_not_mid_turn():
-    h = Harness(min_gap_s=0, hm_min_gap_s=0)
-    asyncio.run(_turn(h, 0.15, start="speaking"))
-    assert h.said == []
-
-
-def test_hm_is_rare():
-    h = Harness(min_gap_s=0, hm_min_gap_s=0, hm_chance=0.3)
-
-    async def run():
-        for _ in range(40):
-            await _turn(h, 0.08)
-
-    asyncio.run(run())
-    assert 5 <= len(h.said) <= 20
-
-
-def test_hm_at_most_once_a_minute():
-    h = Harness(min_gap_s=0, hm_min_gap_s=60)
-
-    async def run():
-        await _turn(h, 0.08)
-        h.t = 30.0
-        await _turn(h, 0.08)
-        h.t = 61.0
-        await _turn(h, 0.08)
-
-    asyncio.run(run())
-    assert len(h.said) == 2

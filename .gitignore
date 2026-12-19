@@ -17,3 +17,6 @@ dist/
 *.sqlite3
 voice-samples/
 .claude/settings.local.json
+
+# SearXNG web search (scripts/setup-searxng.sh): source + venv
+/.searxng/

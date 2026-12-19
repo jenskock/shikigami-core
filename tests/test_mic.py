@@ -37,9 +37,11 @@ def _app(tmp_path):
     )
 
 
-def test_default_vad_silence_is_half_second():
+def test_default_turn_timing_keeps_sentences_whole():
     cfg = load_config()
-    assert cfg.sim.vad_silence_s == 0.5
+    # a VAD stop cuts the STT segment, so it must outlast pauses between words
+    assert cfg.voice.vad_stop_secs == 0.6
+    assert cfg.sim.vad_silence_s == 0.2
 
 
 def test_run_falls_back_to_text_when_voice_is_off(tmp_path):

@@ -1,0 +1,10 @@
+[Unit]
+Description=Wi-Fi heartbeat: ping the router so a mesh learns where the Pi is
+
+[Service]
+ExecStart=/bin/sh %h/shikigami-core/scripts/wifi-heartbeat.sh 10
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

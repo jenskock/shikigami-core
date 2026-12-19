@@ -13,6 +13,11 @@ Routes:
                  the inner state's drives ("affect": energy, company, boredom, 0..1)
   POST /sleep    put Kogane to bed (servos rest, then power off); needs the
                  ``X-Kogane: sleep`` header so a foreign page cannot trigger it
+  GET /mic       WebSocket for push-to-talk: text "hello <rate>", "down", "up";
+                 binary frames are mono int16 PCM at that rate while held
+
+With ``tls_dir`` the page is served over HTTPS (self-signed, made once): browsers
+only hand out the mic on secure pages.
 """
 
 from __future__ import annotations
@@ -20,8 +25,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import socket
+import ssl
+import subprocess
 import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..hal.interfaces import Camera, SensorReading
@@ -31,6 +40,7 @@ if TYPE_CHECKING:
     from aiohttp import web
 
     from ..perception.detectors import Detection
+    from ..voice.remote_mic import RemoteMic
 
 BOUNDARY = "frame"
 
@@ -63,6 +73,9 @@ PAGE = """<!doctype html>
   #stats { display: flex; gap: 24px; font-size: 15px; font-variant-numeric: tabular-nums; }
   #stats b { font-size: 20px; }
   .low { color: #d33; }
+  #tools { width: 100%; max-width: 420px; max-height: 16em; overflow: auto; margin: 0;
+           padding: 8px 10px; border-radius: 8px; background: rgba(127, 127, 127, .12);
+           font: 11px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; }
   #drives { display: grid; gap: 4px; width: 100%; max-width: 420px; }
   #drives .row { display: grid; grid-template-columns: 9em 1fr 3em; align-items: center; gap: 10px;
                  padding: 4px 10px; border-radius: 6px; background: rgba(127, 127, 127, .14); }
@@ -75,6 +88,12 @@ PAGE = """<!doctype html>
   #sleep { font: inherit; padding: 8px 18px; border-radius: 8px; border: 1px solid #d33;
            background: transparent; color: #d33; cursor: pointer; }
   #sleep:disabled { opacity: .5; cursor: default; }
+  #ptt { font: inherit; font-size: 18px; font-weight: 600; width: 100%; max-width: 420px;
+         padding: 22px; border-radius: 14px; border: 2px solid #4a9eff; color: #4a9eff;
+         background: transparent; cursor: pointer; touch-action: none; user-select: none;
+         -webkit-user-select: none; -webkit-touch-callout: none; }
+  #ptt.on { background: #4a9eff; color: #fff; }
+  #ptt-hint { font-size: 13px; opacity: .7; max-width: 420px; text-align: center; }
 </style></head><body>
 <div id="main">
 <img id="cam" src="stream.mjpg" alt="camera stream">
@@ -82,6 +101,8 @@ PAGE = """<!doctype html>
 <label><input type="checkbox" id="boxes" checked> detection boxes</label>
 </div>
 <div id="side">
+<button id="ptt" hidden>Hold to talk</button>
+<div id="ptt-hint" hidden></div>
 <div id="stats">
   <span>battery <b id="bat">–</b></span>
   <span>distance <b id="dist">–</b></span>
@@ -97,6 +118,7 @@ PAGE = """<!doctype html>
   <div class="row"><span class="k">Mic</span><span class="v" id="ui-mic">—</span></div>
 </div>
 <div id="drives" hidden></div>
+<pre id="tools" hidden></pre>
 <button id="sleep" hidden>Shut down</button>
 </div>
 <script>
@@ -121,7 +143,15 @@ PAGE = """<!doctype html>
       $("bat").textContent = b == null ? "–" : `${b} % (${s.battery_v.toFixed(2)} V)`;
       $("bat").className = b != null && b <= 20 ? "low" : "";
       $("sleep").hidden = !s.can_sleep;
+      showPtt(s.push_to_talk);
       $("dist").textContent = s.distance_cm == null ? "–" : `${Math.round(s.distance_cm)} cm`;
+      const tools = s.tools || [];
+      $("tools").hidden = !tools.length;
+      const text = tools.join("\n");
+      if ($("tools").textContent !== text) {
+        $("tools").textContent = text;
+        $("tools").scrollTop = $("tools").scrollHeight;
+      }
       const a = s.affect;
       $("drives").hidden = !a;
       if (a) {
@@ -142,6 +172,99 @@ PAGE = """<!doctype html>
       e.target.textContent = r.ok ? "Going to sleep…" : "Shut down failed";
     } catch { e.target.textContent = "Shut down failed"; }
   };
+  // ---- push-to-talk: this device's mic -> the robot (browser echo/noise cancelling)
+  const ptt = $("ptt"), hint = $("ptt-hint");
+  let mic = null, held = false, sending = false, preroll = [];
+  const PREROLL_CHUNKS = 8;  // ~320 ms said just before pressing still counts
+  function showPtt(available) {
+    if (!available) { ptt.hidden = true; hint.hidden = true; return; }
+    const ok = window.isSecureContext && navigator.mediaDevices;
+    ptt.hidden = !ok;
+    if (!ok) {
+      hint.hidden = false;
+      hint.textContent = "To talk from here, open this page via https://";
+    }
+  }
+  const WORKLET = `class Tap extends AudioWorkletProcessor {
+    constructor() { super(); this.buf = []; this.n = 0; }
+    process(inputs) {
+      const ch = inputs[0] && inputs[0][0];
+      if (ch) { this.buf.push(ch.slice(0)); this.n += ch.length;
+        if (this.n >= sampleRate / 25) {  // 40 ms chunks
+          const out = new Int16Array(this.n); let i = 0;
+          for (const b of this.buf)
+            for (const v of b) out[i++] = Math.max(-1, Math.min(1, v)) * 32767;
+          this.port.postMessage(out.buffer, [out.buffer]); this.buf = []; this.n = 0; } }
+      return true; } }
+  registerProcessor("tap", Tap);`;
+  async function openMic() {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: {
+      echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    const ctx = new AudioContext();
+    const src = new Blob([WORKLET], { type: "text/javascript" });
+    await ctx.audioWorklet.addModule(URL.createObjectURL(src));
+    const node = new AudioWorkletNode(ctx, "tap");
+    ctx.createMediaStreamSource(stream).connect(node);
+    const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+    const ws = new WebSocket(scheme + location.host + "/mic");
+    ws.binaryType = "arraybuffer";
+    await new Promise((ok, fail) => {
+      ws.onopen = ok;
+      ws.onerror = () => fail(new Error("no connection"));
+    });
+    ws.send("hello " + ctx.sampleRate);
+    ws.onclose = () => {
+      stream.getTracks().forEach(t => t.stop()); ctx.close();
+      mic = null; sending = false; setHeld(false); say("Connection lost, press again");
+    };
+    node.port.onmessage = e => {
+      if (sending) { if (ws.readyState === 1) ws.send(e.data); }
+      else { preroll.push(e.data); if (preroll.length > PREROLL_CHUNKS) preroll.shift(); }
+    };
+    return { ctx, ws, stream };
+  }
+  function say(text) { hint.textContent = text; hint.hidden = !text; }
+  function setHeld(on) {
+    held = on; ptt.classList.toggle("on", on);
+    ptt.textContent = on ? "Listening… release to send" : "Hold to talk";
+  }
+  async function down(e) {
+    e.preventDefault();
+    if (held) return;
+    try {
+      if (!mic) {  // first press: permission prompt and connection, then hold again
+        say("Allow the microphone, then hold again");
+        mic = await openMic();
+        say("");
+        return;
+      }
+      await mic.ctx.resume();
+      mic.ws.send("down");
+      for (const c of preroll) mic.ws.send(c);
+      preroll = [];
+      sending = true;
+      setHeld(true);
+    } catch (err) { mic = null; say("Microphone unavailable: " + err.message); }
+  }
+  function up(e) {
+    if (e) e.preventDefault();
+    if (!held) return;
+    setHeld(false);
+    // the last chunk is still in the worklet; keep sending a moment before closing the turn
+    setTimeout(() => {
+      sending = false;
+      if (mic && mic.ws.readyState === 1) mic.ws.send("up");
+    }, 100);
+  }
+  ptt.addEventListener("pointerdown", down);
+  for (const ev of ["pointerup", "pointercancel", "pointerleave"]) ptt.addEventListener(ev, up);
+  ptt.addEventListener("contextmenu", e => e.preventDefault());
+  document.addEventListener("keydown", e => {
+    if (e.code === "Space" && !e.repeat && !ptt.hidden && e.target === document.body) down(e);
+  });
+  document.addEventListener("keyup", e => { if (e.code === "Space") up(e); });
+  document.addEventListener("visibilitychange", () => { if (document.hidden) up(); });
+
   poll(); setInterval(poll, 1000);
 </script></body></html>
 """
@@ -169,6 +292,27 @@ def _encode(img: np.ndarray, max_side: int, quality: int) -> bytes | None:
     from ..hal.camera_base import encode_jpeg
 
     return encode_jpeg(img, max_side, quality)
+
+
+def tls_context(tls_dir: Path, log: logging.Logger) -> ssl.SSLContext:
+    """Server TLS context; makes a self-signed certificate on first use (needs openssl)."""
+    cert, key = tls_dir / "cert.pem", tls_dir / "key.pem"
+    if not (cert.exists() and key.exists()):
+        tls_dir.mkdir(parents=True, exist_ok=True)
+        host = socket.gethostname().split(".")[0] or "kogane"
+        names = sorted({host, f"{host}.local", f"{host}.fritz.box", "localhost"})
+        san = ",".join(f"DNS:{n}" for n in names) + ",IP:127.0.0.1"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256",
+             "-days", "3650", "-subj", f"/CN={host}", "-addext", f"subjectAltName={san}",
+             "-keyout", str(key), "-out", str(cert)],
+            check=True, capture_output=True,
+        )  # fmt: skip
+        key.chmod(0o600)
+        log.info("made a self-signed certificate for %s in %s", ", ".join(names), tls_dir)
+    ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    ctx.load_cert_chain(cert, key)
+    return ctx
 
 
 class JpegCache:
@@ -229,16 +373,22 @@ class CameraWebServer:
         view: Callable[[], str] = lambda: "",
         ui_state: Callable[[], dict[str, str]] | None = None,
         affect: Callable[[], dict[str, float] | None] | None = None,
+        tools: Callable[[], list[str]] | None = None,
         sensors: Callable[[], Awaitable[SensorReading]] | None = None,
         on_sleep: Callable[[], None] | None = None,
+        remote_mic: RemoteMic | None = None,
+        tls_dir: Path | None = None,
         log: logging.Logger | None = None,
     ) -> None:
+        self._remote_mic = remote_mic
+        self._tls_dir = tls_dir
         self.host = host or None  # "" / None = every interface, IPv4 and IPv6
         self.port = port
         self._period = 1.0 / fps if fps > 0 else 0.0
         self._view = view
         self._ui_state = ui_state
         self._affect = affect
+        self._tools = tools
         self._sensors = sensors
         self._on_sleep = on_sleep
         self._log = log or logging.getLogger("shikigami.webcam")
@@ -261,22 +411,27 @@ class CameraWebServer:
         app.router.add_get("/snapshot.jpg", self._snapshot)
         app.router.add_get("/status.json", self._status)
         app.router.add_post("/sleep", self._sleep)
+        app.router.add_get("/mic", self._mic)
         return app
 
     async def start(self) -> None:
         from aiohttp import web
 
         self._stopping.clear()
+        ssl_ctx = None
+        if self._tls_dir is not None:
+            ssl_ctx = await asyncio.to_thread(tls_context, self._tls_dir, self._log)
         runner = web.AppRunner(self.make_app(), access_log=None)
         await runner.setup()
-        site = web.TCPSite(runner, self.host, self.port)
+        site = web.TCPSite(runner, self.host, self.port, ssl_context=ssl_ctx)
         try:
             await site.start()
         except OSError:
             await runner.cleanup()
             raise
         self._runner = runner
-        self._log.info("camera stream: http://%s:%d/", self.host or "*", self.port)
+        scheme = "https" if ssl_ctx is not None else "http"
+        self._log.info("camera stream: %s://%s:%d/", scheme, self.host or "*", self.port)
 
     async def stop(self) -> None:
         self._stopping.set()
@@ -324,10 +479,12 @@ class CameraWebServer:
                 "in_view": self._view(),
                 "ui": self._ui_state() if self._ui_state is not None else {},
                 "affect": self._affect() if self._affect is not None else None,
+                "tools": self._tools() if self._tools is not None else [],
                 "battery_v": reading.battery_v if reading is not None else None,
                 "battery_pct": reading.battery_pct if reading is not None else None,
                 "distance_cm": round(dist, 1) if dist is not None else None,
                 "can_sleep": self._on_sleep is not None,
+                "push_to_talk": self._remote_mic is not None and self._remote_mic.available,
             }
         )
 
@@ -342,6 +499,38 @@ class CameraWebServer:
         self._log.warning("sleep requested from the web page (%s)", request.remote)
         self._on_sleep()
         return web.json_response({"ok": True})
+
+    async def _mic(self, request: web.Request) -> web.StreamResponse:
+        from aiohttp import WSMsgType, web
+
+        remote = self._remote_mic
+        if remote is None:
+            return web.Response(status=404, text="push-to-talk not available")
+        # Browsers send Origin on WebSockets: only this page may use the robot's ears.
+        origin = request.headers.get("Origin", "")
+        if origin and origin.split("://", 1)[-1] != request.host:
+            return web.Response(status=403, text="foreign origin")
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 20)
+        await ws.prepare(request)
+        owner = object()
+        rate = 48000
+        self._log.info("push-to-talk client connected (%s)", request.remote)
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.BINARY:
+                    await remote.audio(owner, msg.data, rate)
+                elif msg.type == WSMsgType.TEXT:
+                    cmd, _, arg = msg.data.partition(" ")
+                    if cmd == "hello" and arg.isdigit() and 8000 <= int(arg) <= 192000:
+                        rate = int(arg)
+                    elif cmd == "down":
+                        await remote.press(owner)
+                    elif cmd == "up":
+                        await remote.release(owner)
+        finally:
+            await remote.release(owner)  # tab closed mid-press: end the turn anyway
+            self._log.info("push-to-talk client gone (%s)", request.remote)
+        return ws
 
     async def _stream(self, request: web.Request) -> web.StreamResponse:
         from aiohttp import web

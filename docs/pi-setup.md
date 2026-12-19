@@ -155,8 +155,15 @@ cd ~/shikigami-core && SHIKIGAMI_CONFIG=config/pi.yaml uv run shikigami   # manu
 
 ### Watch the camera
 
-While the service runs, open **http://kogane.fritz.box:8080/** (or the Pi's IP) on
-the home network: live stream with face boxes and what Kogane sees. The service
+While the service runs, open **https://kogane.fritz.box:8080/** (or the Pi's IP) on
+the home network: live stream with face boxes and what Kogane sees. The certificate
+is self-signed (made once in `data/tls`), so each browser warns once; accept it.
+
+**Hold to talk:** the button on the page sends this device's mic to Kogane while you
+hold it (Space on a laptop). The phone or laptop near your mouth, with the browser's
+echo and noise cancelling, hears far better than the robot's mic next to its servos.
+The first press asks for mic permission; hold again to talk. Browsers only allow the
+mic on HTTPS pages, which is why `config/pi.yaml` sets `webcam.tls: true`. The service
 serves it itself, because only one process can open the camera. Direct links:
 `/stream.mjpg` (MJPEG, `?boxes=0` without boxes), `/snapshot.jpg`, `/status.json`.
 There is no login, so `config/pi.yaml` only listens on all interfaces (`host: ""`, IPv4 and

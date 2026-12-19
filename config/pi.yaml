@@ -13,6 +13,11 @@ sim:
   # loud speech while standing dipped it into under-voltage once. Lower = less
   # current, but at 0.5 the servos drowned out speech during gestures.
   speaker_volume: 1.0
+  # Software boost on the USB mic. At 1.0 normal speech peaked around 1100 and Silero
+  # never started a turn (the robot heard nothing). At 8.0 speech peaked 9k-21k, one
+  # loud turn clipped 0.2%. Watch "turn audio: ... (peak, rms, clipped)" in the log:
+  # aim for peaks of about 5k-20k with clipped at 0%.
+  mic_gain: 6.0
 
 voice:
   turn_audio_dir: data/turns # every heard turn as a WAV, to judge the mic; "" = off
@@ -28,6 +33,9 @@ camera:
 webcam:
   enabled: true
   host: "" # all interfaces, IPv4 + IPv6 — the FritzBox name resolves to both (no login)
+  # HTTPS (self-signed, made once in data/tls) so the page's "Hold to talk" button may
+  # use the phone's or laptop's mic. Browsers warn once per device; accept it.
+  tls: true
 
 body:
   enabled: true # V2 body controller (phase 1, part 4 test). false = V1 behaviour

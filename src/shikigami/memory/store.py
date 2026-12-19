@@ -16,6 +16,7 @@ class Fact:
     category: str
     created_at: float
     person: str | None = None  # who the fact is about; None = general / household
+    expires_at: float | None = None  # short-lived ("hat Husten"); None = for good
 
 
 @dataclass
@@ -54,6 +55,7 @@ class MemoryStore:
                 created_at REAL NOT NULL
             );
             CREATE INDEX IF NOT EXISTS faces_name ON faces(name);
+            CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
             CREATE TABLE IF NOT EXISTS kv (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
@@ -62,6 +64,9 @@ class MemoryStore:
             """
         )
         self._migrate_facts()
+        cols = {r["name"] for r in self._db.execute("PRAGMA table_info(facts)")}
+        if "expires_at" not in cols:
+            self._db.execute("ALTER TABLE facts ADD COLUMN expires_at REAL")
         self._db.commit()
 
     def _migrate_facts(self) -> None:
@@ -90,14 +95,24 @@ class MemoryStore:
         self._db.close()
 
     def remember(
-        self, key: str, value: str, category: str = "fact", person: str | None = None
+        self,
+        key: str,
+        value: str,
+        category: str = "fact",
+        person: str | None = None,
+        days: float | None = None,
     ) -> None:
-        """Store or update a fact; ``person`` attaches it to someone (None = general)."""
+        """Store or update a fact; ``person`` attaches it to someone (None = general).
+        ``days``: a short-lived fact (a cough, an exam on Friday) that is forgotten then."""
+        now = time.time()
+        expires = now + days * 86400 if days else None
         self._db.execute(
-            "INSERT INTO facts(person, key, value, category, created_at) VALUES(?,?,?,?,?) "
+            "INSERT INTO facts(person, key, value, category, created_at, expires_at) "
+            "VALUES(?,?,?,?,?,?) "
             "ON CONFLICT(person, key) DO UPDATE SET value=excluded.value, "
-            "category=excluded.category, created_at=excluded.created_at",
-            (self._person_name(person), key.strip(), value, category, time.time()),
+            "category=excluded.category, created_at=excluded.created_at, "
+            "expires_at=excluded.expires_at",
+            (self._person_name(person), key.strip(), value, category, now, expires),
         )
         self._db.commit()
 
@@ -108,10 +123,24 @@ class MemoryStore:
         )
         self._db.commit()
 
-    def facts(self) -> list[Fact]:
+    def facts(self, now: float | None = None) -> list[Fact]:
+        """Every fact still valid; short-lived ones past their time are deleted."""
+        now = time.time() if now is None else now
+        gone = self._db.execute(
+            "DELETE FROM facts WHERE expires_at IS NOT NULL AND expires_at < ?", (now,)
+        )
+        if gone.rowcount:
+            self._db.commit()
         rows = self._db.execute("SELECT * FROM facts ORDER BY created_at").fetchall()
         return [
-            Fact(r["key"], r["value"], r["category"], r["created_at"], r["person"] or None)
+            Fact(
+                r["key"],
+                r["value"],
+                r["category"],
+                r["created_at"],
+                r["person"] or None,
+                r["expires_at"],
+            )
             for r in rows
         ]
 
@@ -132,11 +161,30 @@ class MemoryStore:
         )
         self._db.commit()
 
-    def recent_events(self, n: int = 8) -> list[Event]:
+    def recent_events(self, n: int = 8, skip: tuple[str, ...] = ()) -> list[Event]:
+        """The last ``n`` events, oldest first, leaving out the kinds in ``skip``."""
+        marks = ",".join("?" * len(skip))
+        where = f"WHERE kind NOT IN ({marks}) " if skip else ""
         rows = self._db.execute(
-            "SELECT ts, kind, payload FROM events ORDER BY id DESC LIMIT ?", (n,)
+            f"SELECT ts, kind, payload FROM events {where}ORDER BY id DESC LIMIT ?", (*skip, n)
         ).fetchall()
         return [Event(r["ts"], r["kind"], json.loads(r["payload"])) for r in reversed(rows)]
+
+    def events_since(self, since: float, skip: tuple[str, ...] = ()) -> list[Event]:
+        """Every event after ``since`` (wall clock), oldest first, without ``skip`` kinds."""
+        marks = ",".join("?" * len(skip))
+        extra = f" AND kind NOT IN ({marks})" if skip else ""
+        rows = self._db.execute(
+            f"SELECT ts, kind, payload FROM events WHERE ts >= ?{extra} ORDER BY id",
+            (since, *skip),
+        ).fetchall()
+        return [Event(r["ts"], r["kind"], json.loads(r["payload"])) for r in rows]
+
+    def count_since(self, kind: str, since: float) -> int:
+        row = self._db.execute(
+            "SELECT count(*) AS n FROM events WHERE kind = ? AND ts >= ?", (kind, since)
+        ).fetchone()
+        return int(row["n"])
 
     def recent_turns(self, n: int, since: float = 0.0) -> list[Event]:
         """The last ``n`` conversation turns (event ``turn``) after ``since``, oldest first."""

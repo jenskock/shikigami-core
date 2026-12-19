@@ -189,6 +189,35 @@ def build_tool_schemas(hooks: ToolHooks) -> list[FunctionSchema]:
                     handler=_vision_handler(vision_tool, hooks),
                 )
             )
+    # Skills (web search, Home Assistant): data tools, the LLM speaks their result.
+    for tool in getattr(hooks, "skill_tools", ()) or ():
+        schemas.append(
+            FunctionSchema(
+                name=tool.name,
+                description=tool.description,
+                properties=tool.properties,
+                required=list(tool.required),
+                handler=_vision_handler(_skill_call(tool.call), hooks),
+            )
+        )
+    # More home tools on demand ("tool search"): only their names cost prompt tokens.
+    deferred = [t.name for t in getattr(hooks, "skill_tools", ()) or () if t.deferred]
+    load_tools = getattr(hooks, "load_tools", None)
+    if deferred and load_tools is not None:
+        from ..skills import FIND_TOOLS_NAME, FIND_TOOLS_PROPERTIES, find_tools_description
+
+        async def find(_name: str, args: dict[str, Any]) -> dict[str, Any]:
+            return load_tools(args)
+
+        schemas.append(
+            FunctionSchema(
+                name=FIND_TOOLS_NAME,
+                description=find_tools_description(deferred),
+                properties=FIND_TOOLS_PROPERTIES,
+                required=[],
+                handler=_vision_handler(find, hooks),
+            )
+        )
     for spec in TOOL_SCHEMAS:
         fn = spec["function"]
         params = fn["parameters"]
@@ -202,6 +231,13 @@ def build_tool_schemas(hooks: ToolHooks) -> list[FunctionSchema]:
             )
         )
     return schemas
+
+
+def _skill_call(call: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]) -> VisionTool:
+    async def run(_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        return await call(args)
+
+    return run
 
 
 def _needs_words(hooks, params: FunctionCallParams) -> bool:

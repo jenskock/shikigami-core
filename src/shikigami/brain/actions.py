@@ -28,6 +28,7 @@ class ActionType(StrEnum):
     MOVE = "move"
     SAY = "say"
     EMOTE = "emote"
+    GESTURE = "gesture"
     REMEMBER = "remember"
     IDLE = "idle"
     QUIET = "quiet"
@@ -54,11 +55,23 @@ class EmoteAction(BaseModel):
     name: str = "neutral"
 
 
+# Conversational body gestures the LLM may pick (hal/picrawler/body.py GESTURES).
+# flinch and droop stay tied to the scared / sad faces.
+LLM_GESTURES = ("nod", "double_nod", "shake", "tilt", "perk", "nuzzle")
+
+
+class GestureAction(BaseModel):
+    type: Literal[ActionType.GESTURE] = ActionType.GESTURE
+    name: str = "nod"
+    intensity: float = 1.0  # 0.3 subtle .. 1.5 big
+
+
 class RememberAction(BaseModel):
     type: Literal[ActionType.REMEMBER] = ActionType.REMEMBER
     key: str
     value: str
     person: str | None = None  # None = the one known person in view, else general
+    days: float | None = None  # short-lived: forgotten after this many days
 
 
 class IdleAction(BaseModel):
@@ -78,7 +91,14 @@ class SleepAction(BaseModel):
 
 
 Action = Annotated[
-    MoveAction | SayAction | EmoteAction | RememberAction | IdleAction | QuietAction | SleepAction,
+    MoveAction
+    | SayAction
+    | EmoteAction
+    | GestureAction
+    | RememberAction
+    | IdleAction
+    | QuietAction
+    | SleepAction,
     Field(discriminator="type"),
 ]
 ACTION_ADAPTER: TypeAdapter[Action] = TypeAdapter(Action)
@@ -187,11 +207,38 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "gesture",
+            "description": (
+                "A small body gesture while you talk, like a person's head: nod when you "
+                "agree or say yes, double_nod for an eager yes, shake for no or "
+                "disagreeing (not angry), tilt when puzzled or wondering, perk when "
+                "something catches your interest, nuzzle for affection. Optional: at most "
+                "one per turn, only when it fits; most turns need none."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "enum": list(LLM_GESTURES)},
+                    "intensity": {
+                        "type": "number",
+                        "minimum": 0.3,
+                        "maximum": 1.5,
+                        "description": "0.5 subtle, 1 normal, 1.5 big. Default 1.",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "remember",
             "description": (
                 "Store something worth knowing later in long-term memory: likes, family, "
                 "friends, pets, hobbies, school, plans, what happened. Same key again "
-                "updates the fact."
+                "updates the fact. Things that pass (a cough, a cold, an exam on Friday, "
+                "a trip next week) with days, so you can ask about them later."
             ),
             "parameters": {
                 "type": "object",
@@ -210,6 +257,13 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                             "Name of the person it is about. Leave it out to attach it to "
                             "the one person you recognize in view right now. "
                             f"'{HOUSEHOLD}' for things about the home, pets or everyone."
+                        ),
+                    },
+                    "days": {
+                        "type": "number",
+                        "description": (
+                            "Only for things that pass: forget it after this many days "
+                            "(cough: 7, exam on Friday: until the day after)."
                         ),
                     },
                 },

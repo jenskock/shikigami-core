@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
+from typing import Any
 
 import aiohttp
 from openai import BadRequestError, DefaultAsyncHttpxClient
@@ -66,9 +68,28 @@ from .chime import ready_chime
 from .mute import ManualMuteStrategy, MicMute
 from .openai_compat_tts import FreeTextVoiceOpenAITTSService
 from .piper_http import PiperHttpTTSService
+from .remote_mic import RemoteMic
 from .tools import ToolHooks, build_tool_schemas
 from .transport import FakeAudioTransport, SounddeviceTransport
 from .turn_audio import TurnAudioRecorder
+
+# Errors that mean "no network" (Wi-Fi gone, DNS, router), not a bad request.
+_NETWORK_ERROR = re.compile(
+    r"cannot connect|name resolution|name or service not known|nodename nor servname|"
+    r"network is unreachable|connection (refused|reset|error)"
+    r"|connecterror|connecttimeout|apiconnectionerror|timed out|no route to host",
+    re.IGNORECASE,
+)
+# A tool's follow-up that hasn't started this long after speaking ended: push it.
+FOLLOWUP_GRACE_S = 2.0
+# A turn this long without a transcript was probably speech that got lost, not a noise.
+_UNHEARD_MIN_SECS = 0.8
+_OFFLINE_RECENT_S = 30.0
+
+
+def is_network_error(error: object) -> bool:
+    return bool(_NETWORK_ERROR.search(str(error)))
+
 
 _LANG_ALIASES = {
     "german": "de",
@@ -255,7 +276,22 @@ def _http_client(timeout_s: float) -> DefaultAsyncHttpxClient:
     return DefaultAsyncHttpxClient(timeout=OpenAITimeout(timeout_s))
 
 
-def build_stt(cfg: Config, session: aiohttp.ClientSession | None = None) -> FrameProcessor:
+def stt_keyterms(configured: list[str], names: list[str]) -> list[str]:
+    """Words the recognizer should favour: the configured ones plus the learned faces'
+    names (so "Ella" isn't heard as "Elle"), each once, configured first."""
+    out: list[str] = []
+    for word in [*configured, *names]:
+        word = word.strip()
+        if word and word.lower() not in {w.lower() for w in out}:
+            out.append(word)
+    return out
+
+
+def build_stt(
+    cfg: Config,
+    session: aiohttp.ClientSession | None = None,
+    names: list[str] | None = None,
+) -> FrameProcessor:
     """Speech-to-text for the mic: OpenAI-compatible upload, or ElevenLabs Scribe.
 
     ElevenLabs streams (realtime websocket) or, with ``stt.streaming: false``, uploads
@@ -266,7 +302,7 @@ def build_stt(cfg: Config, session: aiohttp.ClientSession | None = None) -> Fram
         if not stt.api_key:
             raise ValueError("stt.provider=elevenlabs needs ELEVENLABS_API_KEY (or STT_API_KEY)")
         language = stt_language(stt.language).value if stt.language else None
-        keyterms = list(stt.keyterms) or None
+        keyterms = stt_keyterms(list(stt.keyterms), names or []) or None
         if not stt.streaming:
             if session is None:
                 raise ValueError("stt.streaming=false needs an aiohttp session")
@@ -478,11 +514,19 @@ class VoiceSession(ToolHooks):
         on_phase: Callable[[str], None] | None = None,
         vision_tool: Callable[[str, dict], Awaitable[dict]] | None = None,
         vision_tools: tuple[str, ...] = (),
+        skill_tools: Sequence[Any] = (),
         log: logging.Logger | None = None,
         transport: BaseTransport | None = None,
         tts_service: TTSService | None = None,
+        remote_mic: RemoteMic | None = None,
+        on_trouble: Callable[[str], None] | None = None,
     ) -> None:
         self._cfg = cfg
+        self._remote_mic = remote_mic
+        # "not_understood" (speech without a transcript) or "offline" (no network)
+        self._on_trouble = on_trouble
+        self._turn_t0 = 0.0
+        self._network_error_t = float("-inf")
         self._brain = brain
         self._memory = memory
         self._execute_action = execute
@@ -499,6 +543,11 @@ class VoiceSession(ToolHooks):
         self._phase = "idle"
         self.vision_tool = vision_tool
         self.vision_tools = vision_tools  # empty = all
+        self.skill_tools = list(skill_tools)  # web search, Home Assistant (skills/)
+        # Deferred skill tools the model loaded with find_tools (kept for the session).
+        self._loaded_tools: set[str] = set()
+        self._schemas: list[Any] = []  # every tool schema, offered or not
+        self._context: LLMContext | None = None
         self._log = log or logging.getLogger("shikigami.voice")
         self._transport_override = transport
         self._tts_override = tts_service
@@ -524,6 +573,10 @@ class VoiceSession(ToolHooks):
         self._ttfa_t0: float | None = None
         self._ttfa_ms: float | None = None
         self._timeout_task: asyncio.Task | None = None
+        # A tool asked for a follow-up (its result must be spoken): if Pipecat keeps it
+        # owed (it waits while "the user speaks", and a noise counts), push it ourselves.
+        self._followup_task: asyncio.Task | None = None
+        self._assistant: Any = None  # the assistant aggregator, to push its context
         self._pump_task: asyncio.Task | None = None
         self._runner_task: asyncio.Task | None = None
         self._ready = asyncio.Event()
@@ -565,8 +618,21 @@ class VoiceSession(ToolHooks):
         """The "ready" chime on the speaker. False without a speaker."""
         return await self.play_pcm(ready_chime(self.output_rate))
 
+    @property
+    def replied(self) -> bool:
+        """The model already said something in the current turn."""
+        return bool(self._reply.strip())
+
     def set_muted(self, muted: bool) -> None:
         self._mute.set_muted(muted)
+
+    def _trouble(self, kind: str) -> None:
+        if self._on_trouble is not None:
+            self._on_trouble(kind)
+
+    def _network_trouble(self) -> None:
+        self._network_error_t = time.monotonic()
+        self._trouble("offline")
 
     def note_tool(self, action: Action) -> None:
         self._action_types.append(action.type.value)
@@ -584,8 +650,80 @@ class VoiceSession(ToolHooks):
         self.expect_followup()
         return True
 
+    def _offered_schemas(self, *, rebuild: bool = False) -> list[Any]:
+        """Every tool schema but the deferred ones not loaded yet."""
+        if rebuild or not self._schemas:
+            self._schemas = build_tool_schemas(self)
+            self._loaded_tools.clear()
+        hidden = {t.name for t in self.skill_tools if t.deferred} - self._loaded_tools
+        return [s for s in self._schemas if s.name not in hidden]
+
+    def load_tools(self, args: dict[str, Any]) -> dict[str, Any]:
+        """find_tools: add the deferred tools asked for to the context, so the
+        follow-up completion can call them (Pipecat registers their handlers)."""
+        from ..skills import find_tools
+
+        names = args.get("names") or []
+        if isinstance(names, str):
+            names = [names]
+        query = str(args.get("query") or "")
+        deferred = [t for t in self.skill_tools if t.deferred]
+        found = find_tools(deferred, list(names), query)
+        if not found:
+            return {
+                "ok": False,
+                "error": "no tool matches; use a name from the list",
+                "run_llm": True,
+            }
+        new = [t.name for t in found if t.name not in self._loaded_tools]
+        self._loaded_tools.update(t.name for t in found)
+        if self._context is not None:
+            self._context.set_tools(self._offered_schemas())
+        self._log.info("tools loaded: %s", ", ".join(t.name for t in found))
+        return {
+            "ok": True,
+            "loaded": [t.name for t in found],
+            "new": new,
+            "note": "Call them now if they fit.",
+            "run_llm": True,
+        }
+
     def expect_followup(self) -> None:
         self._followup_pending = True
+        self._watch_followup()
+
+    def _watch_followup(self) -> None:
+        self._stop_followup_watch()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # no event loop (unit tests): nothing to watch
+            return
+        self._followup_task = loop.create_task(self._followup_watchdog())
+
+    def _stop_followup_watch(self) -> None:
+        task = getattr(self, "_followup_task", None)
+        if task is not None:
+            task.cancel()
+        self._followup_task = None
+
+    async def _followup_watchdog(self, after_s: float = FOLLOWUP_GRACE_S) -> None:
+        """The follow-up a tool asked for hasn't started: run it (the answer would
+        otherwise only come with the user's next sentence)."""
+        while True:
+            await asyncio.sleep(after_s)
+            if not self._followup_pending or self.idle:
+                return
+            if not self._bot_speaking:
+                break  # still speaking the words before the tool: wait for the end
+        assistant = getattr(self, "_assistant", None)
+        if assistant is None:
+            return
+        self._log.warning(
+            "tool result not answered %.0f s after speaking ended "
+            "(Pipecat thinks the user speaks: a noise?) - running the model now",
+            after_s,
+        )
+        await assistant.push_context_frame(FrameDirection.UPSTREAM)
 
     def tool_enter(self) -> int:
         self._tools += 1
@@ -610,6 +748,8 @@ class VoiceSession(ToolHooks):
 
     def note_bot_stopped(self) -> None:
         self._bot_speaking = False
+        if self._followup_pending:
+            self._watch_followup()  # the grace time counts from the end of speech
         self._ui(status="thinking" if not self.idle else "idle")
 
     def on_assistant_text(self, text: str) -> None:
@@ -618,11 +758,15 @@ class VoiceSession(ToolHooks):
 
     def append_reply_text(self, text: str) -> None:
         if text:
+            # a second completion (after a tool) starts a new sentence: keep them apart
+            if self._reply and self._reply[-1] in ".!?…" and not text[0].isspace():
+                text = " " + text
             self._reply += text
 
     def note_llm_started(self) -> None:
         self._llm_done = False
         self._followup_pending = False
+        self._stop_followup_watch()
         self._ui(status="thinking")
 
     def note_llm_finished(self) -> None:
@@ -817,6 +961,8 @@ class VoiceSession(ToolHooks):
 
         @llm.event_handler("on_error")
         async def on_llm_error(service, error) -> None:
+            if is_network_error(error.error):
+                self._network_trouble()
             if error.category is ErrorCategory.INVALID_REQUEST:
                 self._log.warning("voice LLM request rejected, continuing: %s", error.error)
                 await service.set_usable(True)
@@ -831,8 +977,9 @@ class VoiceSession(ToolHooks):
                     ),
                 }
             ],
-            tools=build_tool_schemas(self),
+            tools=self._offered_schemas(rebuild=True),
         )
+        self._context = context
         pair = LLMContextAggregatorPair(
             context,
             user_params=_user_params(
@@ -843,11 +990,13 @@ class VoiceSession(ToolHooks):
             ),
         )
 
+        self._assistant = pair.assistant()
         recorder = self._turn_recorder()
 
         @pair.user().event_handler("on_user_turn_started")
         async def _listening(_aggregator, _strategy) -> None:
             self._user_speaking = True
+            self._turn_t0 = time.monotonic()
             if recorder is not None:
                 recorder.turn_started()
             if self.idle:
@@ -860,7 +1009,7 @@ class VoiceSession(ToolHooks):
             if recorder is not None:
                 path = recorder.turn_stopped(text)
                 if path is not None:
-                    self._log.info("turn audio: %s", path)
+                    self._log.info("turn audio: %s (%s)", path, recorder.last_levels)
             if text:
                 self._log.info("heard: %s", text)
                 self._ui(last_heard=text, status="thinking")
@@ -870,6 +1019,11 @@ class VoiceSession(ToolHooks):
                 self._log.warning("user turn ended with no transcript")
                 if self.idle:  # a noise, not a turn: don't stay "listening" (the body nods)
                     self._ui(status="idle")
+                now = time.monotonic()
+                if now - self._network_error_t < _OFFLINE_RECENT_S:
+                    self._trouble("offline")
+                elif now - self._turn_t0 >= _UNHEARD_MIN_SECS:
+                    self._trouble("not_understood")
 
         @pair.assistant().event_handler("on_assistant_turn_stopped")
         async def _on_assistant(_aggregator, message) -> None:
@@ -914,6 +1068,8 @@ class VoiceSession(ToolHooks):
         @worker.event_handler("on_pipeline_error")
         async def _error(_worker, frame) -> None:
             self._log.warning("pipeline error: %s", getattr(frame, "error", frame))
+            if is_network_error(getattr(frame, "error", frame)):
+                self._network_trouble()
             self.finish_turn()
 
         runner = WorkerRunner(handle_sigint=False, handle_sigterm=False)
@@ -967,6 +1123,7 @@ class VoiceSession(ToolHooks):
                 echo_tail_secs=self._cfg.voice.echo_tail_secs,
                 speaker_volume=self._cfg.sim.speaker_volume,
                 highpass_hz=self._cfg.sim.mic_highpass_hz,
+                remote_mic=self._remote_mic,
             )
 
         try:
@@ -992,7 +1149,11 @@ class VoiceSession(ToolHooks):
             return fake, fake.output_rate
 
     def _build_stt(self) -> FrameProcessor:
-        return build_stt(self._cfg, session=self._http)
+        try:
+            names = self._memory.face_names()
+        except Exception:
+            names = []
+        return build_stt(self._cfg, session=self._http, names=names)
 
     def _check_done(self) -> None:
         if not self._llm_done or self._tools > 0 or self._followup_pending:

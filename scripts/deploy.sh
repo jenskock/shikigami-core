@@ -21,6 +21,7 @@ echo "==> rsync code to ${HOST}:${REMOTE_DIR}"
 rsync -avz --delete \
   --exclude '.git' \
   --exclude '.venv' \
+  --exclude '.searxng' \
   --exclude '.env' \
   --exclude '__pycache__' \
   --exclude '.pytest_cache' \
@@ -35,6 +36,13 @@ if [[ -d data/models ]]; then
   rsync -avz --delete ./data/models/ "${HOST}:${REMOTE_DIR}/data/models/"
 else
   echo "==> no local data/models — run 'make setup-vision' here or on the Pi"
+fi
+
+if [[ -d data/voice_lines ]]; then
+  # Made on the Mac (make voice-lines). No --delete: other voices' folders on the Pi stay.
+  echo "==> rsync voice lines (data/voice_lines, made here with make voice-lines)"
+  ssh "$HOST" "mkdir -p '$REMOTE_DIR/data/voice_lines'"
+  rsync -az ./data/voice_lines/ "${HOST}:${REMOTE_DIR}/data/voice_lines/"
 fi
 
 if [[ "$PUSH_ENV" == "1" ]]; then
@@ -73,6 +81,10 @@ uv pip install --python .venv/bin/python \
   "picrawler @ git+https://github.com/sunfounder/picrawler.git" \
   pyaudio  # robot_hat v2.x imports pyaudio at module load
 
+echo "==> SearXNG (web search, own venv in .searxng/; the app starts it on 127.0.0.1)"
+SEARXNG_PYTHON=/usr/bin/python3 scripts/setup-searxng.sh \
+  || echo "WARN: SearXNG install failed — Kogane runs without web search"
+
 echo "==> checks"
 if [[ ! -f .env ]]; then
   echo "WARN: no .env on the Pi — the LLM has no API key. Copy it: DEPLOY_PUSH_ENV=1 make deploy"
@@ -81,6 +93,32 @@ uv run python -c "import picamera2; print('picamera2 ok')" \
   || echo "WARN: picamera2 missing — run 'make setup-pi' (apt install python3-picamera2, enable camera)"
 uv run python -c "import picrawler; print('picrawler ok')" \
   || echo "WARN: picrawler lib missing — motion will fail with BackendUnavailable"
+
+# Wi-Fi in a mesh (several FRITZ!Boxes): after the mesh moved the Pi to another access
+# point, IPv4 stayed unreachable for minutes. A heartbeat ping teaches the mesh the new
+# place at once; Wi-Fi power saving off keeps the Pi from napping through traffic.
+echo "==> Wi-Fi: heartbeat service + power saving off"
+mkdir -p "$HOME/.config/systemd/user"
+cp scripts/wifi-heartbeat.service "$HOME/.config/systemd/user/"
+systemctl --user daemon-reload
+loginctl enable-linger "$USER" 2>/dev/null || true
+systemctl --user enable wifi-heartbeat.service >/dev/null 2>&1 || true
+systemctl --user restart wifi-heartbeat.service \
+  && echo "wifi-heartbeat: $(systemctl --user is-active wifi-heartbeat.service)" \
+  || echo "WARN: wifi-heartbeat did not start: journalctl --user -u wifi-heartbeat"
+WIFI_CON="$(nmcli -g GENERAL.CONNECTION device show wlan0 2>/dev/null || true)"
+if [[ -z "$WIFI_CON" ]]; then
+  echo "Wi-Fi power saving: no active wlan0 connection, skipped"
+elif [[ "$(nmcli -g 802-11-wireless.powersave connection show "$WIFI_CON" 2>/dev/null)" == "2"* ]]; then
+  echo "Wi-Fi power saving: already off ($WIFI_CON)"
+# Takes effect at the next Wi-Fi reconnect or reboot; no reconnect now (it would cut ssh).
+elif nmcli connection modify "$WIFI_CON" 802-11-wireless.powersave 2 2>/dev/null \
+  || sudo -n nmcli connection modify "$WIFI_CON" 802-11-wireless.powersave 2 2>/dev/null; then
+  echo "Wi-Fi power saving: off from the next reconnect/reboot ($WIFI_CON)"
+else
+  echo "WARN: Wi-Fi power saving needs sudo once, on the Pi:"
+  echo "  sudo nmcli connection modify \"$WIFI_CON\" 802-11-wireless.powersave 2"
+fi
 REMOTE
 
 if [[ "$RUN" == "1" ]]; then

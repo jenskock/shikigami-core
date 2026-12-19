@@ -1,0 +1,32 @@
+# SearXNG settings for Kogane's web search (skills.web_search). The app starts SearXNG
+# with these (skills/searxng.py): bound to 127.0.0.1 on skills.web_search.port, a
+# random secret key per start (SEARXNG_SECRET), JSON output for the app.
+use_default_settings:
+  engines:
+    # A few general web engines only: fewer requests per search, less memory on the Pi.
+    # Wikipedia/Wikidata need general.contact_url (Wikimedia's bot policy), so not here.
+    keep_only:
+      - duckduckgo
+      - brave
+      - google
+      - startpage
+      - qwant
+general:
+  instance_name: "kogane-search"
+  enable_metrics: false
+search:
+  safe_search: 1
+  default_lang: "de"
+  formats: [json]
+  autocomplete: ""
+server:
+  bind_address: "127.0.0.1"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+outgoing:
+  request_timeout: 3.0
+  max_request_timeout: 6.0
+ui:
+  static_use_hash: false

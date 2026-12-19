@@ -126,7 +126,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 await app.run()
         finally:
-            await app.stop()
+            # A failing stop must not hide why the app stopped (that error comes first).
+            try:
+                await app.stop()
+            except Exception:
+                log.exception("shutdown failed")
 
     with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(run())

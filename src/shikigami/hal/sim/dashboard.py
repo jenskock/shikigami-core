@@ -78,6 +78,22 @@ QComboBox#speed QAbstractItemView {{
 """
 
 
+# The inner state bars, same as the web page (app/webcam.py).
+DRIVES = (
+    ("energy", "Energy"),
+    ("social", "Wants company"),
+    ("boredom", "Bored"),
+    ("happy", "Happy"),
+    ("arousal", "Lively"),
+)
+
+
+def drive_value(affect: dict[str, float], key: str) -> int:
+    """0..100 for a bar; "happy" is valence (-1..1) mapped to 0..1."""
+    raw = (affect.get("valence", 0.0) + 1) / 2 if key == "happy" else affect.get(key, 0.0)
+    return round(100 * max(0.0, min(1.0, raw)))
+
+
 class SimDashboard:
     FACE_W = FACE_W
     FACE_H = FACE_H
@@ -112,6 +128,8 @@ class SimDashboard:
         self._face_dirty = True
         self._cam_dirty = True
         self._mic_bar_muted: bool | None = None
+        self._drives_box: Any | None = None
+        self._drive_bars: dict[str, tuple[Any, Any]] = {}
 
         if enabled:
             try:
@@ -201,6 +219,7 @@ class SimDashboard:
             side_l.addSpacing(8)
             for key, title in (
                 ("mood", "Mood"),
+                ("activity", "Activity"),
                 ("face", "Face"),
                 ("motion", "Motion"),
                 ("status", "Status"),
@@ -218,6 +237,36 @@ class SimDashboard:
                 row.addWidget(v, 1)
                 side_l.addLayout(row)
                 self._labels[key] = v
+
+            # Inner state bars, as on the web page (hidden without an inner state).
+            self._drives_box = QWidget()
+            drives_l = QVBoxLayout(self._drives_box)
+            drives_l.setContentsMargins(0, 0, 0, 0)
+            drives_l.setSpacing(4)
+            drives_title = QLabel("INNER STATE")
+            drives_title.setObjectName("section")
+            drives_l.addSpacing(6)
+            drives_l.addWidget(drives_title)
+            for key, title in DRIVES:
+                row = QHBoxLayout()
+                k = QLabel(title)
+                k.setObjectName("key")
+                k.setFixedWidth(110)
+                bar = QProgressBar()
+                bar.setRange(0, 100)
+                bar.setTextVisible(False)
+                bar.setFixedHeight(8)
+                pct = QLabel("")
+                pct.setObjectName("muted")
+                pct.setFixedWidth(40)
+                pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                row.addWidget(k)
+                row.addWidget(bar, 1)
+                row.addWidget(pct)
+                drives_l.addLayout(row)
+                self._drive_bars[key] = (bar, pct)
+            self._drives_box.setVisible(False)
+            side_l.addWidget(self._drives_box)
 
             lvl = QLabel("LEVEL")
             lvl.setObjectName("section")
@@ -336,11 +385,15 @@ class SimDashboard:
             while not self._closed and self._app is not None:
                 self.pump()
                 st = self.state
-                if st is not None:
+                if st is not None and not self._closed:  # the window may close in pump()
                     self._sync_body(st)
                 await asyncio.sleep(_PUMP_DT_S)
         except asyncio.CancelledError:
             raise
+        except RuntimeError as exc:  # a Qt widget deleted under us while closing
+            if not self._closed:
+                raise
+            self._log.debug("dashboard closed while drawing: %s", exc)
 
     def pump(self) -> None:
         """Flush Qt input/paint events. Safe to call often; does not push textures."""
@@ -378,6 +431,7 @@ class SimDashboard:
         mapping = {
             "backend": f"backend · {st.backend}",
             "mood": st.mood or "—",
+            "activity": st.activity or "—",
             "face": self.emotion or "—",
             "motion": st.last_motion or "—",
             "status": st.status or "—",
@@ -397,9 +451,24 @@ class SimDashboard:
                 self._mic_bar.setObjectName("muted" if muted else "")
                 self._mic_bar.style().unpolish(self._mic_bar)
                 self._mic_bar.style().polish(self._mic_bar)
+        self._sync_drives(st.affect)
         self._sync_mute_button(muted)
         self._sync_body(st)
         self._sync_tools(st)
+
+    def _sync_drives(self, affect: dict[str, float] | None) -> None:
+        box = self._drives_box
+        if box is None:
+            return
+        if box.isVisible() != (affect is not None):
+            box.setVisible(affect is not None)
+        if affect is None:
+            return
+        for key, (bar, pct) in self._drive_bars.items():
+            value = drive_value(affect, key)
+            if bar.value() != value:
+                bar.setValue(value)
+                pct.setText(f"{value} %")
 
     def _sync_tools(self, st: SimState) -> None:
         view = self._tools_view

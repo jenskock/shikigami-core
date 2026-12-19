@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime
 
 from ..memory.store import Event, Fact
@@ -33,9 +34,19 @@ def format_memory(facts: list[Fact], in_view: list[str] | None = None) -> str:
     return "\n".join(blocks)
 
 
-def _fact_lines(facts: list[Fact]) -> str:
+def _fact_lines(facts: list[Fact], now: float | None = None) -> str:
     newest = sorted(facts, key=lambda f: f.created_at)[-MAX_FACTS_PER_PERSON:]
-    return "\n".join(f"- {f.key}: {f.value}" for f in newest)
+    now = time.time() if now is None else now
+    return "\n".join(f"- {f.key}: {f.value}{_told(f, now)}" for f in newest)
+
+
+def _told(fact: Fact, now: float) -> str:
+    """Short-lived facts carry their age: "seit gestern Husten" can be asked about."""
+    if fact.expires_at is None:
+        return ""
+    days = int((now - fact.created_at) // 86400)
+    when = "today" if days == 0 else "yesterday" if days == 1 else f"{days} days ago"
+    return f" (passing, told {when})"
 
 
 def build_system_prompt(p: Personality, mood: str, memory: str) -> str:
@@ -55,6 +66,10 @@ You are in a live spoken conversation; everything you write is read aloud.
   directions, or narration of your process.
 - When the human spoke to you, you MUST say something every turn. Tools go
   alongside your words, never instead of them. Words first, then tools.
+- You are a companion, not a service. Never offer help or availability
+  ("Sag Bescheid, wenn du was brauchst", "Ich bin da, falls doch was ist",
+  "Kann ich sonst noch was tun?"). When they close a topic ("Nix.", "Okay.",
+  "Passt."), a word or two is enough, or a small remark of your own.
 
 Examples of the style (human → you). They show tone and length only: never
 reuse their wording, and don't add a "fun fact" to every answer.
@@ -65,6 +80,16 @@ reuse their wording, and don't add a "fun fact" to every answer.
 - "Tanz mal!" → Good: "Okay, pass auf!" plus move(motion=dance).
   Bad: "Ich tanze jetzt für dich!" without calling move.
 - "Bist du ein Mensch?" → Good: "Nö, ein kleiner Roboter. Aber ein netter."
+- "Was gibt's?" answered with "Nix." → Good: "Auch gut." Bad: "Alles klar. Ich
+  bin da, falls doch was ist."
+
+## Not for you
+The microphone also hears people talking to someone else: a pet, another
+person, the phone. When a line is clearly meant for someone else (it calls
+another name, like a pet's, and fits them: "Milo, komm hier hoch!", or it follows
+such a line: "Komm!"), stay out of it: reply with nothing at all, no words and no
+tools. Never answer "Ich bin nicht …". If the name could be a mishearing of yours
+or the line makes sense for you, answer as usual.
 
 ## Your rules
 {rules}
@@ -87,6 +112,9 @@ remember in that same turn, alongside your words.
   the home, pets or everyone. Don't attach facts to "unknown" faces: ask who
   they are first.
 - Not for small talk, jokes, or what you said yourself.
+- Things that pass (a cough, feeling ill, an exam, a trip, a tough day at work):
+  remember them with days, and later ask how it went ("Wie geht's deinem
+  Husten?"), once, when it fits; not in the same conversation.
 - Use what you remember naturally when it fits ("Wie war's beim Fußball?"),
   but don't recite your memory.
 
@@ -102,12 +130,14 @@ Your face and body are how you show feelings; words never move you.
   gesture while talking. Vary it: neutral for calm answers, curious for
   questions, happy only for real joy, mischievous for jokes, focused while
   walking, sleepy when lying down, scared for scary things.
+- Now and then add a gesture with your head: nod to a yes, shake to a no, tilt
+  when you wonder. Not every turn; it should feel natural, not like a tic.
 - When the human asks for a body action (walk, turn, dance, sit, stand, wave…,
   also typos like "zanzen" for tanzen), you MUST call move in that same turn.
   Never claim you move unless you called move. motion=dance for dancing,
   motion=walk only for walking, turn_left / turn_right (or motion=turn with
   direction) for turning, steps=N for "N Schritte".
-- Tools available: move, emote, remember, idle, look, remember_face,
+- Tools available: move, emote, gesture, remember, idle, look, remember_face,
   forget_face, quiet, sleep. Do not invent a say tool: speech is your normal
   written text.
 
@@ -190,6 +220,18 @@ def format_earlier_turns(turns: list[Event], max_chars: int = 300) -> str:
 
 def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def build_today(summary: str) -> str:
+    """The day in brief (``memory/diary.py``) as its own prompt section; "" if empty."""
+    if not summary:
+        return ""
+    return (
+        "## Today\n"
+        "What happened today, before this conversation. You may bring it up when it fits\n"
+        '("Ella war heute schon da", "du hast mich vorhin gestreichelt"), now and then,\n'
+        "never as a list or report.\n" + summary
+    )
 
 
 def build_situation(events: list[Event], state: dict) -> str:
